@@ -1,11 +1,13 @@
 Property.CMakeOutputPath_c\-ares: string = `@('.'->MakeAbsolute())`->MakeAbsolute()
 %Target "Lib_c-ares_c-ares"
 {
+	Target.CLanguage "GNU89"
 	Compile
 	{
 		!!Compile.Type "C"
 		SearchPath += [
 			`@('.'->MakeAbsolute())`->MakeAbsolute(),
+			`@(CMakeIntermediateDirectory)/External_c-ares`->MakeAbsolute(),
 			`@('../../../../External/c-ares'->MakeAbsolute())`->MakeAbsolute(),
 			`@('../../../../External/c-ares'->MakeAbsolute())/include`->MakeAbsolute(),
 			`@('../../../../External/c-ares'->MakeAbsolute())/src/lib`->MakeAbsolute(),
@@ -14,8 +16,10 @@ Property.CMakeOutputPath_c\-ares: string = `@('.'->MakeAbsolute())`->MakeAbsolut
 		PreprocessorDefines += [
 			"CARES_BUILDING_LIBRARY",
 			"HAVE_CONFIG_H=1",
+			"NDEBUG",
 			"_DARWIN_C_SOURCE"
 		]
+		CLanguage "GNU89"
 	}
 	Property.MalterlibTargetNameType "Normal"
 	Compile.AllowNonExisting true
@@ -25,7 +29,8 @@ Property.CMakeOutputPath_c\-ares: string = `@('.'->MakeAbsolute())`->MakeAbsolut
 	}
 	Target.Type "StaticLibrary"
 	Target.BaseName "c-ares_c-ares"
-	Target.BaseFileName "c-ares"
+	Target.FileExtension ".a"
+	Target.BaseFileName "libcares"
 	%Group "src"
 	{
 		%Group "lib"
@@ -167,6 +172,10 @@ Property.CMakeOutputPath_c\-ares: string = `@('.'->MakeAbsolute())`->MakeAbsolut
 				Compile.Type "C"
 			}
 			%File `@('../../../../External/c-ares'->MakeAbsolute())/src/lib/ares_sysconfig_mac.c`
+			{
+				Compile.Type "C"
+			}
+			%File `@('../../../../External/c-ares'->MakeAbsolute())/src/lib/ares_sysconfig_pase.c`
 			{
 				Compile.Type "C"
 			}
