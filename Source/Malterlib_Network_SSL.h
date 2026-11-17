@@ -45,6 +45,7 @@ namespace NMib::NNetwork
 			, EVerificationFlag_DisallowEllipticCurveDHKeyExchange = DMibBit(10) // Unsupported by this TLS backend; rejected when set.
 			, EVerificationFlag_AllowInsecureCipherSuites          = DMibBit(11)
 			, EVerificationFlag_AllowInsecureSSLVersions           = DMibBit(12)
+			, EVerificationFlag_AllowPinnedTrustAnchor             = DMibBit(13) // Waive the CA bit requirement for a pinned trust anchor.
 		};
 
 		enum EProtocol
