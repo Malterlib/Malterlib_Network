@@ -1802,6 +1802,9 @@ namespace NMib::NNetwork
 			}
 		;
 
+		// BoringSSL rejects fragment lists longer than SSL_IOVEC_MAX.
+		static_assert(CSSLTransport::mc_nMaxCipherFragments <= SSL_IOVEC_MAX);
+
 		for (;;)
 		{
 			CRYPTO_IVEC Fragments[CSSLTransport::mc_nMaxCipherFragments];
@@ -2568,13 +2571,17 @@ namespace NMib::NNetwork
 		;
 	}
 
+	// Completion reads depend on direct record opening. They run after the handshake with zero-copy enabled and renegotiation
+	// disabled. The ciphertext queue stays within BoringSSL's fragment limit, and plaintext goes into separate buffers.
 	bool CSSLConnection::f_OpenHeld(void *_pData, umint _nLen, CSocketOperationResult &o_Result)
 	{
 		return fg_RunProtectRegisters
 			(
 				[&]() -> decltype(auto)
 				{
-					return mp_pInternal->f_TryOpenInto(_pData, _nLen, o_Result);
+					bool const bOpened = mp_pInternal->f_TryOpenInto(_pData, _nLen, o_Result);
+					DMibFastCheck(bOpened);
+					return bOpened;
 				}
 			)
 		;
