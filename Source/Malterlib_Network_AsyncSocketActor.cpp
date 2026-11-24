@@ -122,6 +122,9 @@ namespace NMib::NNetwork
 		void f_ShutdownDone(NStr::CStr const &_Error);
 
 		void f_HandleDataMessage(NContainer::CSharedByteVector &&_Data);
+		void f_CallOnReceiveData(NContainer::CSharedByteVector &&_Data);
+		bool f_IsReceivePaused() const;
+		bool f_IsGatheringReceive() const;
 		void f_DeliverReceiveBuffer();
 		bool f_HasBufferedReceive() const;
 		EIncomingDataResult f_CheckIncomingData();
@@ -179,6 +182,7 @@ namespace NMib::NNetwork
 
 		CAsyncSocketCallbacks m_Callbacks;
 		NContainer::TCVector<NContainer::CSharedByteVector> m_DeferredOnReciveData;
+		NContainer::TCVector<NSys::CIoStreamSegment> m_PausedSegments; // Retaining these segments keeps their buffers charged against the receive window.
 		CNotifyClose m_DeferredNotifyClose;
 
 		NConcurrency::TCPromise<CFinishConnectionResult> m_FinishConnectionPromise;
@@ -200,7 +204,8 @@ namespace NMib::NNetwork
 		umint m_FramentationSize = 0;
 
 		umint m_nSendOpsInFlight = 0;
-		umint m_nOutgoingSubmitted = 0; // Reserved plaintext excluded from later gathers until completion.
+		umint m_nOutgoingSubmitted = 0;     // Reserved plaintext excluded from later gathers until completion.
+		umint m_nUnhandledReceiveBytes = 0; // Counts bytes delivered to receive handlers whose futures are pending, when a limit is configured.
 
 		NContainer::TCVector<CSendReservation> m_SendReservations; // Preallocated for the window; indexed free list avoids per-send scans or growth.
 		umint m_nSendReservationsInUse = 0;
@@ -212,6 +217,7 @@ namespace NMib::NNetwork
 		NNetwork::ENetTCPState m_PendingProcessState = NNetwork::ENetTCPState_None;
 		NNetwork::ENetTCPState m_DeferredCloseStates = NNetwork::ENetTCPState_None; // Held until earlier stream bytes, including peer close frames, have been delivered.
 		NNetwork::ENetTCPState m_StateBeforeSocket = NNetwork::ENetTCPState_None;   // Latch reports queued during accept before socket handover, including terminal handshake failures.
+		NNetwork::ENetTCPState m_PausedStates = NNetwork::ENetTCPState_None;        // Holds read and close reports because a paused readiness read can leave earlier stream bytes unread.
 
 		bool m_bClient = false;
 		bool m_bInProcessState = false;
@@ -222,6 +228,7 @@ namespace NMib::NNetwork
 		bool m_bCompletionIo = false;
 		bool m_bReceiveStreamActive = false; // Close states wait for the stream's one terminal segment.
 		bool m_bReceiveStreamEnded = false;
+		bool m_bReceivePaused = false;
 
 		bool m_bDeferredShutdownCleanup = false;
 #if DMibConfig_Tests_Enable
@@ -864,6 +871,9 @@ namespace NMib::NNetwork
 
 		if (Internal.m_State == EState_Connected)
 		{
+			// A pending receive handler can leave a partial buffer from readiness reads. Flush it before the close notification so the caller gets those bytes.
+			Internal.f_DeliverReceiveBuffer();
+
 			// Delay write shutdown until queued and in-flight sends drain.
 			if (!_bFatal && !Internal.m_nOutgoingQueuedBytes && !Internal.m_nSendOpsInFlight)
 				fp_Shutdown();
@@ -935,6 +945,11 @@ namespace NMib::NNetwork
 			Internal.m_DeferredCloseStates = NNetwork::ENetTCPState_None;
 			fp_ProcessState(DeferredStates);
 		}
+
+		// Keep draining any remaining socket after disconnect and discard its payload. Releasing held buffers frees the receive window so shutdown
+		// can finish while receive handlers are pending.
+		if (Internal.m_pSocket)
+			fp_ResumeReceive();
 	}
 
 	void CAsyncSocketActor::fp_Shutdown()
@@ -1386,6 +1401,15 @@ namespace NMib::NNetwork
 		if (f_IsDestroyed())
 			return;
 
+		// New segments must follow held segments to preserve stream order even if the receive limit allows delivery again. This includes the
+		// terminal segment, which can release the close notification.
+		if (!_bHeldOnly && (Internal.f_IsReceivePaused() || !Internal.m_PausedSegments.f_IsEmpty()))
+		{
+			Internal.m_bReceivePaused = true;
+			Internal.m_PausedSegments.f_Insert(fg_Move(_Segment));
+			return;
+		}
+
 		auto &Segment = _Segment;
 		bool bTerminal = !_bHeldOnly && (Segment.m_Status != NSys::EIoCompletionStatus::mc_Done || !Segment.m_nBytes);
 
@@ -1715,8 +1739,106 @@ namespace NMib::NNetwork
 			return;
 		}
 
-		if (m_Callbacks.m_fOnReceiveData)
+		f_CallOnReceiveData(fg_Move(_Data));
+	}
+
+	void CAsyncSocketActor::CInternal::f_CallOnReceiveData(NContainer::CSharedByteVector &&_Data)
+	{
+		if (!m_Callbacks.m_fOnReceiveData)
+			return;
+
+		if (!m_Callbacks.m_nMaxUnhandledReceiveBytes)
+		{
 			m_Callbacks.m_fOnReceiveData.f_CallDiscard(fg_Move(_Data));
+			return;
+		}
+
+		// A result handler scheduled on the socket actor would keep the actor alive until the receive handler completes.
+		m_pThis->fp_CallOnReceiveData(fg_Move(_Data)) > NConcurrency::g_DirectResult / NConcurrency::fg_LogError("Mib/Network", "Delivering received data failed").f_IgnoreActorDeleted();
+	}
+
+	// Before acceptance, pause at the next receive check once a delivery is deferred to limit how much data a peer can make the connection buffer.
+	// A completion segment can produce several deliveries before that check. An active upgrade check still needs to read. After disconnect,
+	// reading must also continue so local shutdown can observe the peer's close.
+	bool CAsyncSocketActor::CInternal::f_IsReceivePaused() const
+	{
+		if (m_State == EState_Disconnected)
+			return false;
+
+		if (m_bDeferringCallbacks)
+			return !m_fCheckUpgrade && !m_DeferredOnReciveData.f_IsEmpty();
+
+		return m_Callbacks.m_nMaxUnhandledReceiveBytes && m_nUnhandledReceiveBytes >= m_Callbacks.m_nMaxUnhandledReceiveBytes;
+	}
+
+	bool CAsyncSocketActor::CInternal::f_IsGatheringReceive() const
+	{
+		return m_Callbacks.m_nMaxUnhandledReceiveBytes && m_nUnhandledReceiveBytes;
+	}
+
+	// A failed receive handler releases its share of the receive limit just as a successful handler does.
+	NConcurrency::TCFuture<void> CAsyncSocketActor::fp_CallOnReceiveData(NContainer::CSharedByteVector _Data)
+	{
+		umint nBytes = _Data.f_GetLen();
+		mp_pInternal->m_nUnhandledReceiveBytes += nBytes;
+
+		// A receive handler may depend on the socket actor being destroyed. If the actor is destroyed while the handler is pending,
+		// this coroutine never resumes.
+		co_await NConcurrency::ECoroutineFlag_BreakSelfReference;
+
+		auto HandleResult = co_await mp_pInternal->m_Callbacks.m_fOnReceiveData(fg_Move(_Data)).f_Wrap();
+		if (!HandleResult)
+			DMibLogWithCategory(Mib/Network, Debug, "Handling received data failed: {}", HandleResult.f_GetExceptionStr());
+
+		if (!f_IsDestroyed())
+			fp_ReceiveHandled(nBytes);
+
+		co_return {};
+	}
+
+	void CAsyncSocketActor::fp_ReceiveHandled(umint _nBytes)
+	{
+		auto &Internal = *mp_pInternal;
+		Internal.m_nUnhandledReceiveBytes -= _nBytes;
+
+		if (!Internal.m_nUnhandledReceiveBytes && Internal.m_State == EState_Connected && !Internal.f_GetCompletionIoReceive())
+			Internal.f_DeliverReceiveBuffer();
+
+		fp_ResumeReceive();
+	}
+
+	// Replay held segments and drain unread data before processing a deferred close.
+	void CAsyncSocketActor::fp_ResumeReceive()
+	{
+		auto &Internal = *mp_pInternal;
+		if (!Internal.m_bReceivePaused || Internal.f_IsReceivePaused())
+			return;
+
+		Internal.m_bReceivePaused = false;
+
+		auto PausedSegments = fg_Move(Internal.m_PausedSegments);
+		for (umint iSegment = 0; iSegment < PausedSegments.f_GetLen(); ++iSegment)
+		{
+			if (Internal.m_bReceivePaused)
+			{
+				for (umint iRemaining = iSegment; iRemaining < PausedSegments.f_GetLen(); ++iRemaining)
+					Internal.m_PausedSegments.f_Insert(fg_Move(PausedSegments[iRemaining]));
+
+				return;
+			}
+
+			fp_ReceiveStreamInput(fg_Move(PausedSegments[iSegment]), false);
+		}
+
+		if (Internal.m_bReceivePaused)
+			return;
+
+		NNetwork::ENetTCPState PausedStates = fg_Exchange(Internal.m_PausedStates, NNetwork::ENetTCPState_None);
+		if (!Internal.f_GetCompletionIoReceive())
+			PausedStates = PausedStates | NNetwork::ENetTCPState_Read;
+
+		if (PausedStates)
+			fp_ProcessState(PausedStates);
 	}
 
 	bool CAsyncSocketActor::CInternal::f_HasBufferedReceive() const
@@ -1861,7 +1983,7 @@ namespace NMib::NNetwork
 		if (Internal.m_Callbacks.m_fOnReceiveData)
 		{
 			for (auto &Message : Internal.m_DeferredOnReciveData)
-				Internal.m_Callbacks.m_fOnReceiveData.f_CallDiscard(fg_Move(Message));
+				Internal.f_CallOnReceiveData(fg_Move(Message));
 			Internal.m_DeferredOnReciveData.f_Clear();
 		}
 		if (Internal.m_Callbacks.m_fOnClose && Internal.m_bOnCloseCalled)
@@ -1939,6 +2061,8 @@ namespace NMib::NNetwork
 
 		fp_CheckHandshake(Internal);
 
+		fp_ResumeReceive();
+
 		return fg_Move(Subscription);
 	}
 
@@ -1980,6 +2104,17 @@ namespace NMib::NNetwork
 
 		if (!Internal.m_pSocket || !Internal.m_pSocket->f_IsValid() || f_IsDestroyed())
 			return;
+
+		// A close report can overtake unread data while reads are paused.
+		if (Internal.m_bReceivePaused && !Internal.f_GetCompletionIoReceive())
+		{
+			NNetwork::ENetTCPState HeldStates = NNetwork::ENetTCPState_Read | NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed;
+			Internal.m_PausedStates = Internal.m_PausedStates | (_StateAdded & HeldStates);
+			_StateAdded = _StateAdded & ~HeldStates;
+
+			if (!_StateAdded)
+				return;
+		}
 
 		if
 		(
@@ -2044,6 +2179,16 @@ namespace NMib::NNetwork
 							break;
 						}
 
+						if (Internal.f_IsReceivePaused())
+						{
+							if (!Internal.m_fCheckUpgrade)
+								fp_ProcessIncoming();
+
+							// A pause can leave unread data without another readiness report. Resuming must try a read directly.
+							Internal.m_bReceivePaused = true;
+							break;
+						}
+
 						if (!Internal.m_fCheckUpgrade && Internal.m_State == EState_Connected && Internal.m_IncomingData.f_IsEmpty())
 						{
 							umint DeliverySize = fg_Max(Internal.m_FramentationSize, umint(4096));
@@ -2061,7 +2206,10 @@ namespace NMib::NNetwork
 
 							if (Result.m_nBytes == 0 && !Result.m_bSentNetwork && !Result.m_bReceivedNetwork)
 							{
-								Internal.f_DeliverReceiveBuffer();
+								// With receive limiting enabled, combine short reads while handlers are pending to reduce callback traffic.
+								// The last handler to finish flushes a partial buffer, so waiting for those bytes in a handler can stall delivery.
+								if (!Internal.f_IsGatheringReceive())
+									Internal.f_DeliverReceiveBuffer();
 								break;
 							}
 							DMibLog(DebugVerbose3, " ++++ {} Received data {}", !Internal.m_bClient, Result.m_nBytes);
@@ -2133,10 +2281,20 @@ namespace NMib::NNetwork
 				;
 		}
 
+		// The read loop can pause with a close already reported in this call. Defer that close until the unread data is drained.
+		if (Internal.m_bReceivePaused && !Internal.f_GetCompletionIoReceive())
+		{
+			NNetwork::ENetTCPState CloseStates = NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed;
+			Internal.m_PausedStates = Internal.m_PausedStates | (_StateAdded & CloseStates);
+			_StateAdded = _StateAdded & ~CloseStates;
+		}
+
 		auto fFlushIncomingBeforeClose = [&]
 			{
 				if (Internal.m_State != EState_Connected)
 					return;
+
+				Internal.f_DeliverReceiveBuffer();
 
 				if (Internal.m_fCheckUpgrade)
 				{
