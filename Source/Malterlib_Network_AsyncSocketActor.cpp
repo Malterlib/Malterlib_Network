@@ -2116,6 +2116,10 @@ namespace NMib::NNetwork
 				return;
 		}
 
+		// On readiness sockets, the peer's close can be reported before a read event for its final bytes.
+		if ((_StateAdded & NNetwork::ENetTCPState_Closed) && !Internal.f_GetCompletionIoReceive())
+			_StateAdded = _StateAdded | NNetwork::ENetTCPState_Read;
+
 		if
 		(
 			Internal.m_bReceiveStreamActive
