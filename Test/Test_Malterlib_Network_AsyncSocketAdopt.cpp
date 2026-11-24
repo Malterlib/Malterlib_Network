@@ -7,6 +7,7 @@
 #include <Mib/Network/Sockets/TCP>
 #include <Mib/Concurrency/Actor/Timer>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Cryptography/RandomID>
 #include <Mib/File/File>
 #include <Mib/Time/Stopwatch>
 
@@ -61,6 +62,7 @@ namespace
 	{
 		TCVector<TCPromise<void>> m_HeldReceives;
 		CStr m_Received;
+		CStr m_ReceivedAtClose;
 		uint64 m_nReceived = 0;
 		uint64 m_nReceivedAtClose = 0;
 		bool m_bHoldReceives = false;
@@ -91,6 +93,7 @@ namespace
 		;
 		Callbacks.m_fOnClose = g_ActorFunctor / [_pState](EAsyncSocketStatus _Reason, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
 			{
+				_pState->m_ReceivedAtClose = _pState->m_Received;
 				_pState->m_bClosed = true;
 				_pState->m_nReceivedAtClose = _pState->m_nReceived;
 				fg_ReportChange();
@@ -408,6 +411,91 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 				)
 			;
 		}
+
+		co_return {};
+	};
+
+	DMibTestSuite("Data Before Close") -> TCFuture<void>
+	{
+		constexpr umint c_nConnections = 20;
+
+		TCActor<CAsyncSocketServerActor> Server = fg_ConstructActor<CAsyncSocketServerActor>();
+		auto ServerDestroy = co_await fg_AsyncDestroy(Server);
+
+		TCSharedPointer<TCVector<CAsyncSocketNewServerConnection>> pConnections = fg_Construct();
+
+		CAsyncSocketServerCallbacks ServerCallbacks;
+		ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pConnections](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+			{
+				pConnections->f_Insert(fg_Move(_Connection));
+				fg_ReportChange();
+				co_return {};
+			}
+		;
+
+		// On a Unix domain socket, the peer's close can be reported while its final bytes are still unread. Each run listens on a path of its own,
+		// since a later run listening on the same path would take the connections of an earlier one.
+		CStr SocketPath = fg_GetSafeUnixSocketPath("{}/AsyncSocketAdopt_{}.socket"_f << NFile::CFile::fs_GetProgramDirectory() << NCryptography::fg_RandomID().f_Left(8));
+		CNetAddress Address = CSocket::fs_ResolveAddress("UNIX:" + SocketPath);
+
+		auto Listen = co_await Server(&CAsyncSocketServerActor::f_StartListenAddress, fg_CreateVector(Address), ENetFlag_None, fg_Move(ServerCallbacks), nullptr);
+
+		umint nClosed = 0;
+		umint nComplete = 0;
+		for (umint iConnection = 0; iConnection < c_nConnections; ++iConnection)
+		{
+			auto BlockingActorCheckout = fg_BlockingActor();
+			co_await
+				(
+					g_Dispatch(BlockingActorCheckout) / [Address]()
+					{
+						CSocket Socket;
+						Socket.f_Connect(Address, nullptr, g_Timeout);
+						Socket.f_Send("last", 4);
+						Socket.f_Close();
+					}
+				)
+			;
+
+			if
+			(
+				!co_await fg_WaitUntil
+				(
+					[pConnections]
+					{
+						return !pConnections->f_IsEmpty();
+					}
+				)
+			)
+			{
+				break;
+			}
+
+			CAsyncSocketNewServerConnection Accepted = fg_Move(pConnections->f_GetFirst());
+			pConnections->f_Remove(0);
+
+			TCSharedPointer<CPeerState> pState = fg_Construct();
+			TCActorInterface<CAsyncSocketActor> Socket = co_await Accepted.f_Accept(fg_PeerCallbacks(pState, 0));
+
+			bool bClosed = co_await fg_WaitUntil
+				(
+					[pState]
+					{
+						return pState->m_bClosed;
+					}
+				)
+			;
+			if (bClosed)
+				++nClosed;
+
+			if (pState->m_ReceivedAtClose == "last")
+				++nComplete;
+
+			co_await Socket.f_Destroy();
+		}
+
+		DMibExpect(nClosed, ==, c_nConnections);
+		DMibExpect(nComplete, ==, c_nConnections);
 
 		co_return {};
 	};
