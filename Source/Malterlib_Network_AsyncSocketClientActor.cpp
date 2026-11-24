@@ -44,6 +44,14 @@ namespace NMib::NNetwork
 		mp_Timeout = _Timeout;
 	}
 
+	// New sockets register on _Binding's I/O loop. Its queue is the connection actors' initial scheduling preference. Use f_PickIoLoopBinding
+	// on this actor's concurrency manager at CAsyncSocketActor::mc_Priority so the loop outlives the connections. An empty binding lets each new
+	// connection pick its own loop.
+	void CAsyncSocketClientActor::f_SetDefaultIoLoopBinding(NConcurrency::CIoLoopBinding const &_Binding)
+	{
+		mp_IoLoopBinding = _Binding;
+	}
+
 	void CAsyncSocketClientActor::f_SetDefaultUpgradeCheckFactory(FAsyncSocketUpgradeCheckFactory const &_fCheckUpgradeFactory)
 	{
 		mp_fCheckUpgradeFactory = _fCheckUpgradeFactory;
@@ -105,7 +113,7 @@ namespace NMib::NNetwork
 			_fSocketFactory = NNetwork::CSocket_TCP::fs_GetFactory();
 
 		// The connection actor must share its socket's I/O loop manager so the loop survives until the socket shuts down.
-		NConcurrency::CIoLoopBinding IoBinding = f_ConcurrencyManager().f_PickIoLoopBinding(CAsyncSocketActor::mc_Priority);
+		NConcurrency::CIoLoopBinding IoBinding = mp_IoLoopBinding ? mp_IoLoopBinding : f_ConcurrencyManager().f_PickIoLoopBinding(CAsyncSocketActor::mc_Priority);
 
 		FAsyncSocketUpgradeCheck fCheckUpgrade;
 		if (mp_fCheckUpgradeFactory)
@@ -180,7 +188,7 @@ namespace NMib::NNetwork
 			co_return DMibErrorInstance("Connect to address cannot be empty");
 
 		// Use this actor's manager so loop ownership and shutdown share its lifetime.
-		NConcurrency::CIoLoopBinding IoBinding = f_ConcurrencyManager().f_PickIoLoopBinding(CAsyncSocketActor::mc_Priority);
+		NConcurrency::CIoLoopBinding IoBinding = mp_IoLoopBinding ? mp_IoLoopBinding : f_ConcurrencyManager().f_PickIoLoopBinding(CAsyncSocketActor::mc_Priority);
 
 		CPendingConnection *pPending;
 		{
