@@ -341,7 +341,7 @@ private:
 	;
 
 	void fp_TestRetainedDeliveries();
-	void fp_TestCorruptRecordEndsStream();
+	void fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerReset);
 	void fp_TestUpgradeToSSL(bool _bHandshakeWithData = false);
 };
 
@@ -440,7 +440,8 @@ void CAsyncSocket_Tests::f_DoTests()
 		fp_TestDeferredBytesBeforeAcceptClose();
 		fp_TestUpgradeToSSL();
 		fp_TestUpgradeToSSL(true);
-		fp_TestCorruptRecordEndsStream();
+		fp_TestCorruptRecordEndsStream(false);
+		fp_TestCorruptRecordEndsStream(true);
 		fp_TestRetainedDeliveries();
 		{
 			DMibTestPath("SSL Client Certificate");
@@ -2070,9 +2071,11 @@ void CAsyncSocket_Tests::fp_TestRetainedDeliveries()
 	}
 }
 
-void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
+// With _bHeldUntilPeerReset, the corrupt record waits behind a held receive handler until the peer has reset the connection, so the alert
+// that opening the record sends fails when the record is replayed.
+void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerReset)
 {
-	DMibTestPath("Corrupt Record Ends Stream");
+	DMibTestPath(_bHeldUntilPeerReset ? "Corrupt Held Record After Peer Reset" : "Corrupt Record Ends Stream");
 
 	CActorRunLoopTestHelper RunLoopHelper;
 
@@ -2093,8 +2096,10 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 	{
 		CMutual m_Lock;
 		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
+		TCVector<TCPromise<void>> m_HeldReceives;
 		CStr m_ServerCloseReason;
 		EAsyncSocketStatus m_ServerCloseStatus = EAsyncSocketStatus_None;
+		bool m_bServerAccepted = false;
 		bool m_bServerReceived = false;
 		bool m_bServerClosed = false;
 	};
@@ -2118,6 +2123,23 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 			}
 		}
 	;
+	// The round trip returns after the server socket has handled what it was notified of before, and the callbacks it dispatched have run.
+	auto fServerRoundTrip = [&]
+		{
+			TCActor<CAsyncSocketActor> ServerSocket;
+			{
+				DMibLock(pState->m_Lock);
+				ServerSocket = pState->m_ServerSocket.f_GetActor();
+			}
+
+			(
+				g_Dispatch(ServerSocket) / []
+				{
+				}
+			)
+			.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
 	auto CleanupServer = g_OnScopeExit / [&]
 		{
 			pState->m_ServerSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
@@ -2128,9 +2150,12 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 	ServerActor(&CAsyncSocketServerActor::f_SetDefaultTimeout, g_Timeout).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
 
 	CAsyncSocketServerCallbacks ServerCallbacks;
-	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak, _bHeldUntilPeerReset](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
 		{
 			CAsyncSocketCallbacks SocketCallbacks;
+			if (_bHeldUntilPeerReset)
+				SocketCallbacks.m_nMaxUnhandledReceiveBytes = 1;
+
 			SocketCallbacks.m_fOnClose = g_ActorFunctor / [pStateWeak](EAsyncSocketStatus _Status, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
 				{
 					if (auto pState = pStateWeak.f_Lock())
@@ -2143,13 +2168,23 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 					co_return {};
 				}
 			;
-			SocketCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak](CSharedByteVector _Data) -> TCFuture<void>
+			SocketCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak, _bHeldUntilPeerReset](CSharedByteVector _Data) -> TCFuture<void>
 				{
-					if (auto pState = pStateWeak.f_Lock())
+					TCPromiseFuturePair<void> Held;
 					{
+						auto pState = pStateWeak.f_Lock();
+						if (!pState)
+							co_return {};
+
 						DMibLock(pState->m_Lock);
 						pState->m_bServerReceived = true;
+						if (!_bHeldUntilPeerReset)
+							co_return {};
+
+						pState->m_HeldReceives.f_Insert(fg_Move(Held.m_Promise));
 					}
+
+					co_await fg_Move(Held.m_Future);
 					co_return {};
 				}
 			;
@@ -2158,6 +2193,7 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 			{
 				DMibLock(pState->m_Lock);
 				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
 			}
 			co_return {};
 		}
@@ -2215,12 +2251,13 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 		}
 		DMibExpect(nSent, ==, umint(sizeof(Hello)));
 	}
+	// The receive handler can run before the result of the accept reaches the connection handler that records the server socket.
 	bool bTimedOut = fWaitForCondition
 		(
 			[&]
 			{
 				DMibLock(pState->m_Lock);
-				return pState->m_bServerReceived;
+				return pState->m_bServerAccepted && pState->m_bServerReceived;
 			}
 		)
 	;
@@ -2231,6 +2268,36 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 		for (umint iByte = 0; iByte < sizeof(Garbage); ++iByte)
 			Garbage[iByte] = uint8(0xA5 ^ iByte);
 		fg_SendBeneathRecordLayer(pClient->f_GetOSSocket(), Garbage, sizeof(Garbage));
+	}
+
+	if (_bHeldUntilPeerReset)
+	{
+		// The client sent the record before the reset, so the server finds it behind the held handler.
+		fServerRoundTrip();
+		{
+			DMibTestPath("Corrupt record waits for the held handler");
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_HeldReceives.f_GetLen(), ==, 1);
+			DMibExpectFalse(pState->m_bServerClosed);
+		}
+
+		pClient->f_SetAbortOnClose();
+		pClient->f_Close();
+		fServerRoundTrip();
+		{
+			DMibTestPath("Connection stays open until the handler is released");
+			DMibLock(pState->m_Lock);
+			DMibExpectFalse(pState->m_bServerClosed);
+		}
+
+		TCVector<TCPromise<void>> HeldReceives;
+		{
+			DMibLock(pState->m_Lock);
+			HeldReceives = fg_Move(pState->m_HeldReceives);
+		}
+
+		for (auto &Promise : HeldReceives)
+			Promise.f_SetResult();
 	}
 
 	bTimedOut = fWaitForCondition
@@ -2247,9 +2314,19 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream()
 		DMibExpectFalse(bTimedOut);
 		DMibLock(pState->m_Lock);
 		DMibExpect(pState->m_ServerCloseStatus, ==, EAsyncSocketStatus_AbnormalClosure);
+
+		if (_bHeldUntilPeerReset)
+		{
+			// A replayed record fails to open, or fails to send the alert that opening it causes. A reset that ended the connection without
+			// replaying the record reports the failed receive instead.
+			CStr const &Reason = pState->m_ServerCloseReason;
+			bool bReplayed = Reason.f_Find("WRONG_VERSION_NUMBER") >= 0 || Reason.f_Find("send") >= 0;
+			DMibExpect(bReplayed ? CStr() : Reason, ==, "");
+		}
 	}
 
-	pClient->f_Close();
+	if (!_bHeldUntilPeerReset)
+		pClient->f_Close();
 }
 
 void CAsyncSocket_Tests::fp_TestUpgradeToSSL(bool _bHandshakeWithData)

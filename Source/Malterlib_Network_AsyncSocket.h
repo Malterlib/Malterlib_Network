@@ -61,6 +61,7 @@ namespace NMib::NNetwork
 	{
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (NContainer::CSharedByteVector _Message)> m_fOnReceiveData;
 		NConcurrency::TCActorFunctor<NConcurrency::TCFuture<void> (EAsyncSocketStatus _Reason, NStr::CStr _Message, EAsyncSocketCloseOrigin _Origin)> m_fOnClose;
+		umint m_nMaxUnhandledReceiveBytes = 0; // At this nonzero limit, readiness reads pause or receive completions wait. Pending handlers must finish without waiting for later data.
 	};
 
 	struct CAsyncSocketActor : public NConcurrency::CActor
@@ -94,6 +95,7 @@ namespace NMib::NNetwork
 
 #if DMibConfig_Tests_Enable
 		NConcurrency::TCFuture<void> f_DebugStopProcessing(fp64 _Timeout);
+		NConcurrency::TCFuture<void> f_DebugWaitForReceivePaused();
 #endif
 
 		static constexpr NConcurrency::EPriority mc_Priority = NConcurrency::EPriority_NormalHighCPU;
@@ -120,6 +122,9 @@ namespace NMib::NNetwork
 
 		NConcurrency::TCFuture<void> fp_Destroy() override;
 
+		NConcurrency::TCFuture<void> fp_CallOnReceiveData(NContainer::CSharedByteVector _Data);
+		void fp_ReceiveHandled(umint _nBytes);
+		void fp_ResumeReceive();
 		void fp_StateAdded(NNetwork::ENetTCPState _StateAdded);
 		void fp_Disconnect(EAsyncSocketStatus _Status, NStr::CStr const &_Reason, bool _bFatal, EAsyncSocketCloseOrigin _Origin);
 		void fp_SetSocket(NStorage::TCUniquePointer<NNetwork::ICSocket> &&_pSocket);
@@ -159,6 +164,9 @@ namespace NMib::NNetwork
 
 		NConcurrency::TCUnsafeFuture<NConcurrency::TCActorInterface<CAsyncSocketActor>> f_Accept(CAsyncSocketCallbacks _Callbacks);
 		void f_Reject(NStr::CStr const &_Error) const;
+#if DMibConfig_Tests_Enable
+		NConcurrency::TCFuture<void> f_DebugWaitForReceivePaused() const;
+#endif
 
 	protected:
 		struct CRepliedHelper

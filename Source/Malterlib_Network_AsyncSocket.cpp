@@ -30,6 +30,14 @@ namespace NMib::NNetwork
 			mp_Connection.f_Bind<&CAsyncSocketActor::fp_RejectConnection>(_Error).f_DiscardResult();
 	}
 
+#if DMibConfig_Tests_Enable
+	// Before acceptance only this connection holds the socket actor, so tests wait for its reads to pause through it.
+	NConcurrency::TCFuture<void> CAsyncSocketNewConnection::f_DebugWaitForReceivePaused() const
+	{
+		return mp_Connection(&CAsyncSocketActor::f_DebugWaitForReceivePaused).f_Call();
+	}
+#endif
+
 	NConcurrency::TCUnsafeFuture<NConcurrency::TCActorInterface<CAsyncSocketActor>> CAsyncSocketNewConnection::f_Accept(CAsyncSocketCallbacks _Callbacks)
 	{
 		if (mp_pHelper->m_bRepliedToConnection.f_Exchange(true))
