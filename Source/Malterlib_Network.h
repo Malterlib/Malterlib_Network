@@ -151,6 +151,7 @@ namespace NMib::NNetwork
 		, ENetAddressType_TCPv4 = 1
 		, ENetAddressType_TCPv6 = 2
 		, ENetAddressType_Unix  = 3
+		, ENetAddressType_VSock = 4
 	};
 
 	enum ENetAddressStringFlag
@@ -180,6 +181,22 @@ namespace NMib::NNetwork
 
 	using CNetAddressTCPv4 = TCNetAddressTCP<CNetAddressIPv4, ENetAddressType_TCPv4>;
 	using CNetAddressTCPv6 = TCNetAddressTCP<CNetAddressIPv6, ENetAddressType_TCPv6>;
+
+	// Identifies a virtio socket by machine context ID and port. Windows can represent the address but rejects it for socket operations.
+	struct CNetAddressVSock
+	{
+		static ENetAddressType fs_GetType();
+
+		static constexpr ENetAddressType mc_Type = ENetAddressType_VSock;
+		static constexpr uint32 mc_ContextID_Hypervisor = 0;
+		static constexpr uint32 mc_ContextID_Local = 1; // Linux uses this CID for loopback. macOS reserves it.
+		static constexpr uint32 mc_ContextID_Host = 2;
+		static constexpr uint32 mc_ContextID_Any = 0xFFFFFFFF;
+		static constexpr uint32 mc_Port_Any = 0xFFFFFFFF;
+
+		uint32 m_ContextID = 0;
+		uint32 m_Port = 0;
+	};
 
 	enum ENetTCPState
 	{
