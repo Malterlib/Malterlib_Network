@@ -96,8 +96,17 @@ namespace NMib::NNetwork
 		auto ConnectToAddress = fg_Move(ConnectAddresses[0]);
 		auto BindToAddress = fg_Move(BindAddresses[0]);
 
-		if (_Port)
-			ConnectToAddress.f_SetPort(_Port);
+		if (_Port && !ConnectToAddress.f_SetPort(_Port))
+		{
+			// The TCP port accessors don't handle virtio socket addresses, whose ports are 32-bit. _Port is a TCP port, so a virtio port above
+			// 65535 goes in the address, as VSOCK:<CID>:<Port>.
+			NNetwork::CNetAddressVSock VSockAddress;
+			if (ConnectToAddress.f_Get(VSockAddress))
+			{
+				VSockAddress.m_Port = _Port;
+				ConnectToAddress.f_Set(VSockAddress);
+			}
+		}
 
 		co_return co_await f_ConnectAddress(fg_Move(ConnectToAddress), fg_Move(BindToAddress), fg_Move(_fSocketFactory), fg_Move(_ConnectToAddress));
 	}
