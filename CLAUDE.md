@@ -27,6 +27,13 @@ The Network module provides cross-platform networking functionality including TC
 - **CNetAddressIPv6** - IPv6 address representation
 - **CNetAddressTCPv4** - TCP over IPv4 address with port
 - **CNetAddressTCPv6** - TCP over IPv6 address with port
+- **CNetAddressVSock** identifies a virtio socket (`AF_VSOCK`) by a 32-bit context ID and a 32-bit port. Write both
+  numbers in decimal as `VSOCK:<Context ID>:<Port>`. For example, `VSOCK:2:1024` addresses port 1024 on the VM host.
+  The resolver parses the address without DNS. On macOS and Linux, stream sockets can connect, listen and accept
+  connections where a virtio transport is available. Windows supports parsing, formatting and comparison but rejects
+  attempts to connect or listen.
+  Use `CNetAddressVSock::m_Port` to read or set the port. For virtio addresses, `CNetAddress::f_GetPort` returns zero
+  and `f_SetPort` returns false. Pass zero for the separate port argument to `CAsyncSocketClientActor::f_Connect`.
 
 ### Key Enums
 
@@ -340,5 +347,5 @@ MalterlibBuildShowProgress=false ./mib build Tests
 - Always check return values and handle partial operations
 - The module uses Malterlib's custom memory allocators
 - SSL contexts can be shared between multiple sockets
-- Unix domain sockets use the "UNIX:" prefix in addresses
+- Use the `UNIX:` prefix for Unix domain socket addresses and `VSOCK:` for virtio socket addresses.
 - IPv6 addresses must be enclosed in brackets when specifying ports

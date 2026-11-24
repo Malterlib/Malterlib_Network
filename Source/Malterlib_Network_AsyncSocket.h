@@ -234,7 +234,7 @@ namespace NMib::NNetwork
 				NStr::CStr _ConnectToAddress // The server to connect to
 				, NStr::CStr _BindAddress // The src address to bind to. Leave empty to not bind
 				, NMib::NNetwork::ENetAddressType _PreferAddress // The preferred type of address to connect to
-				, uint16 _Port // The port to connect to
+				, uint16 _Port // Pass zero to keep the port in _ConnectToAddress. Virtio socket addresses require zero.
 				, NNetwork::FVirtualSocketFactory _fSocketFactory // The factory to use for creating the sockets. If empty/nullptr it will default to CSocket_TCP::fs_GetFactory()
 			)
 			-> NConcurrency::TCFuture<CAsyncSocketNewClientConnection>
@@ -285,7 +285,7 @@ namespace NMib::NNetwork
 		struct CListenResult
 		{
 			NConcurrency::CActorSubscription m_Subscription;
-			NContainer::TCVector<uint16> m_ListenPorts;
+			NContainer::TCVector<uint32> m_ListenPorts; // Virtio socket ports use the full 32 bits.
 		};
 
 		struct CInternal;

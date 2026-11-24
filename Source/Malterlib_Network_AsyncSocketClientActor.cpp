@@ -96,7 +96,13 @@ namespace NMib::NNetwork
 		auto BindToAddress = fg_Move(BindAddresses[0]);
 
 		if (_Port)
+		{
+			// A virtio port is part of the address and can exceed the range of the TCP port argument.
+			if (ConnectToAddress.f_GetType() == NNetwork::ENetAddressType_VSock)
+				co_return DMibErrorInstance(NStr::fg_Format("Pass zero for the port argument to use the port in virtio socket address '{}'", _ConnectToAddress));
+
 			ConnectToAddress.f_SetPort(_Port);
+		}
 
 		co_return co_await f_ConnectAddress(fg_Move(ConnectToAddress), fg_Move(BindToAddress), fg_Move(_fSocketFactory), fg_Move(_ConnectToAddress));
 	}
