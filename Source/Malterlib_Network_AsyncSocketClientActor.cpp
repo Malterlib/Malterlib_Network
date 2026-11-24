@@ -94,6 +94,76 @@ namespace NMib::NNetwork
 		co_return co_await f_ConnectAddress(fg_Move(ConnectToAddress), fg_Move(BindToAddress), fg_Move(_fSocketFactory), fg_Move(_ConnectToAddress));
 	}
 
+	// Takes ownership of a connected stream socket and applies the client's defaults. The descriptor closes if adoption fails before handoff.
+	// A custom socket's f_InheritHandle must take ownership of the descriptor at handoff even if inheritance fails.
+	// An empty _fSocketFactory uses CSocket_TCP. The factory receives an empty hostname, so a TLS factory must supply any name needed for SNI
+	// or hostname verification.
+	auto CAsyncSocketClientActor::f_AdoptConnection(NNetwork::CInheritedSocketHandle _Socket, NNetwork::FVirtualSocketFactory _fSocketFactory)
+		-> NConcurrency::TCFuture<CAsyncSocketNewClientConnection>
+	{
+		if (!_fSocketFactory)
+			_fSocketFactory = NNetwork::CSocket_TCP::fs_GetFactory();
+
+		// The connection actor must share its socket's I/O loop manager so the loop survives until the socket shuts down.
+		NConcurrency::CIoLoopBinding IoBinding = f_ConcurrencyManager().f_PickIoLoopBinding(CAsyncSocketActor::mc_Priority);
+
+		FAsyncSocketUpgradeCheck fCheckUpgrade;
+		if (mp_fCheckUpgradeFactory)
+		{
+			auto CaptureScope = co_await (NConcurrency::g_CaptureExceptions % "Creating the upgrade check of the adopted connection failed");
+
+			fCheckUpgrade = mp_fCheckUpgradeFactory();
+		}
+
+		NConcurrency::TCActor<CAsyncSocketActor> ConnectionActor = f_ConcurrencyManager().f_ConstructActor
+			(
+				fg_Construct<CAsyncSocketActor>(true, mp_MaxMessageSize, mp_FragmentationSize, mp_SendWindowBytes, mp_Timeout, fg_Move(fCheckUpgrade))
+			)
+		;
+
+		if (IoBinding.m_pLoop)
+			ConnectionActor->f_SetInitialQueue(IoBinding.m_iQueue);
+
+		NStorage::TCUniquePointer<NNetwork::ICSocket> pSocket;
+		{
+			auto CaptureScope = co_await NConcurrency::g_CaptureExceptions.f_Specific<NCryptography::CExceptionCryptography, NNetwork::CExceptionNet>();
+
+			NException::CDisableExceptionTraceScope DisableExceptionTrace;
+			NConcurrency::CIoLoopCreateScope IoLoopScope(IoBinding);
+
+			pSocket = _fSocketFactory("");
+
+			// The socket can report state before handover. The actor records those reports until it owns the socket.
+			pSocket->f_InheritHandle
+				(
+					_Socket.f_Detach()
+					, [WeakConnectionActor = ConnectionActor.f_Weak()](NNetwork::ENetTCPState _StateAdded)
+					{
+						auto ConnectionActor = WeakConnectionActor.f_Lock();
+						if (!ConnectionActor)
+							return;
+
+						DMibLogWarningOrDiscardResult
+							(
+								ConnectionActor.f_Bind<&CAsyncSocketActor::fp_StateAdded>(_StateAdded)
+								, "Mib/Network"
+								, "Reporting the socket state to the connection actor failed"
+							)
+						;
+					}
+				)
+			;
+		}
+
+		co_await ConnectionActor(&CAsyncSocketActor::fp_SetSocket, fg_Move(pSocket));
+
+		auto ConnectionResult = co_await ConnectionActor(&CAsyncSocketActor::fp_FinishConnection);
+		if (ConnectionResult.m_Result == CAsyncSocketActor::EFinishConnectionResult_Error)
+			co_return DMibErrorInstance(ConnectionResult.m_ConnectionInfo.m_Error);
+
+		co_return CAsyncSocketNewClientConnection(fg_Move(ConnectionActor), fg_Move(ConnectionResult.m_ConnectionInfo.m_pSocketInfo), ConnectionResult.m_ConnectionInfo.m_PeerAddress);
+	}
+
 	auto CAsyncSocketClientActor::f_ConnectAddress
 		(
 			NNetwork::CNetAddress _ConnectToAddress
