@@ -2192,6 +2192,11 @@ namespace NMib::NNetwork
 				return;
 		}
 
+		// The socket can report a close before read readiness for the last bytes. A final read can also finish a pending handshake,
+		// so the caller may see a successful connection followed by an abnormal close.
+		if ((_StateAdded & NNetwork::ENetTCPState_Closed) && !Internal.f_GetCompletionIoReceive())
+			_StateAdded = _StateAdded | NNetwork::ENetTCPState_Read;
+
 		if
 		(
 			Internal.m_bReceiveStreamActive
@@ -2208,6 +2213,24 @@ namespace NMib::NNetwork
 			if (!_StateAdded)
 				return;
 		}
+
+		auto fFlushIncomingBeforeClose = [&]
+			{
+				if (Internal.m_State != EState_Connected)
+					return;
+
+				Internal.f_DeliverReceiveBuffer();
+
+				if (Internal.m_fCheckUpgrade)
+				{
+					Internal.m_fCheckUpgrade.f_Clear();
+					Internal.f_MoveAllUpgradeCheckDataToIncoming();
+				}
+
+				if (!Internal.m_IncomingData.f_IsEmpty())
+					fp_ProcessIncoming();
+			}
+		;
 
 		if
 		(
@@ -2227,6 +2250,17 @@ namespace NMib::NNetwork
 				}
 			;
 
+			// If the final socket read fails after a close report, flush any partial upgrade marker as ordinary data. A failure in the upgrade check
+			// itself rejects those bytes. A read failure without a close report also leaves the marker undelivered.
+			auto fReadFailed = [&](NStr::CStr const &_Error, bool _bSocketReadFailed)
+				{
+					if (_bSocketReadFailed && (_StateAdded & (NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed)))
+						fFlushIncomingBeforeClose();
+
+					fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Error), true, EAsyncSocketCloseOrigin_Remote);
+				}
+			;
+
 			do
 			{
 				if (Internal.f_GetCompletionIoReceive())
@@ -2243,6 +2277,7 @@ namespace NMib::NNetwork
 
 				NNetwork::CSocketOperationResult CombinedResults;
 				uint8 Data[4096];
+				bool bInSocketRead = false;
 				try
 				{
 					while (true)
@@ -2276,7 +2311,9 @@ namespace NMib::NNetwork
 							}
 
 							umint Capacity = Buffer.f_GetLen();
+							bInSocketRead = true;
 							NNetwork::CSocketOperationResult Result = Internal.m_pSocket->f_Receive(Buffer.f_GetArray() + Internal.m_nReceiveFill, Capacity - Internal.m_nReceiveFill);
+							bInSocketRead = false;
 							CombinedResults += Result;
 							Internal.m_nReceiveFill += Result.m_nBytes;
 
@@ -2302,7 +2339,9 @@ namespace NMib::NNetwork
 						}
 
 						umint Size = Internal.m_fCheckUpgrade ? 1 : 4096;
+						bInSocketRead = true;
 						NNetwork::CSocketOperationResult Result = Internal.m_pSocket->f_Receive(Data, Size);
+						bInSocketRead = false;
 #if DMibConfig_IoDebug_Enable
 						if (auto *pStats = NNetwork::fg_NetIoStats())
 						{
@@ -2340,12 +2379,12 @@ namespace NMib::NNetwork
 				}
 				catch (NCryptography::CExceptionCryptography const &_Exception)
 				{
-					fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+					fReadFailed(_Exception.f_GetErrorStr(), bInSocketRead);
 					return;
 				}
 				catch (NNetwork::CExceptionNet const &_Exception)
 				{
-					fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+					fReadFailed(_Exception.f_GetErrorStr(), bInSocketRead);
 					return;
 				}
 				if (CombinedResults.m_bReceivedNetwork)
@@ -2364,24 +2403,6 @@ namespace NMib::NNetwork
 			Internal.m_PausedStates = Internal.m_PausedStates | (_StateAdded & CloseStates);
 			_StateAdded = _StateAdded & ~CloseStates;
 		}
-
-		auto fFlushIncomingBeforeClose = [&]
-			{
-				if (Internal.m_State != EState_Connected)
-					return;
-
-				Internal.f_DeliverReceiveBuffer();
-
-				if (Internal.m_fCheckUpgrade)
-				{
-					Internal.m_fCheckUpgrade.f_Clear();
-					Internal.f_MoveAllUpgradeCheckDataToIncoming();
-				}
-
-				if (!Internal.m_IncomingData.f_IsEmpty())
-					fp_ProcessIncoming();
-			}
-		;
 
 		if (_StateAdded & NNetwork::ENetTCPState_RemoteClosed)
 		{
