@@ -1804,6 +1804,8 @@ namespace NMib::NNetwork
 
 		// BoringSSL rejects fragment lists longer than SSL_IOVEC_MAX.
 		static_assert(CSSLTransport::mc_nMaxCipherFragments <= SSL_IOVEC_MAX);
+		// The hold buffer must cover any output size BoringSSL can derive from a record header.
+		static_assert(CSSLTransport::mc_nPlainHoldSize >= SSL3_RT_MAX_ENCRYPTED_LENGTH);
 
 		for (;;)
 		{
@@ -1850,8 +1852,8 @@ namespace NMib::NNetwork
 				if (nConsumed)
 					continue;
 
-				// Use holdover storage when caller capacity cannot fit a record body or reads could stop making progress.
-				if (mp_Transport.f_GetCipherPending() > SSL3_RT_HEADER_LENGTH)
+				// BoringSSL requests more output only once the full record is buffered.
+				if (Ret == ssl_open_v_need_output)
 				{
 					umint nRoom = 0;
 					uint8 *pHold = mp_Transport.f_BeginHold(nRoom);
@@ -1879,6 +1881,13 @@ namespace NMib::NNetwork
 					if (HeldRet == ssl_open_v_close_notify)
 					{
 						fShutdown();
+						return true;
+					}
+
+					// A second request for output space would leave the read stuck on this record.
+					if (HeldRet == ssl_open_v_need_output)
+					{
+						fReadFailed();
 						return true;
 					}
 
