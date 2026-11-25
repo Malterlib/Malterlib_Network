@@ -21,6 +21,10 @@ The Network module provides cross-platform networking functionality including TC
 - **CAsyncSocketServerActor** - Server-side async socket actor with accept loop
 - **CResolveActor** - Asynchronous DNS resolution actor
 
+#### Host Interfaces
+- **fg_GetInterfaceAddressesIPv4** lists IPv4 interface addresses, masks and available point-to-point peers on macOS.
+- **fg_SubscribeInterfaceAddressChangesIPv4** requests a refresh when the macOS routing socket reports address changes.
+
 #### Address Types
 - **CNetAddress** - Universal network address container
 - **CNetAddressIPv4** - IPv4 address representation
@@ -138,6 +142,27 @@ If you stop earlier, schedule the next read yourself because queued datagrams ma
 
 Other send and receive errors throw `CExceptionNet`. Windows rejects these operations. On Windows, adoption attempts
 to close the incoming handle before reporting that the operation is unsupported.
+
+### Interface Addresses
+
+Include `<Mib/Network/InterfaceAddresses>` to list or watch IPv4 addresses on macOS. On other platforms, enumeration
+throws `CExceptionNet` and the subscription future fails.
+
+1. Await `fg_SubscribeInterfaceAddressChangesIPv4(CActorFunctorCoalesced)` before taking the first snapshot. The
+   future returns a `CActorSubscription` once the routing socket is open and the watch has requested I/O registration.
+   The socket can then receive changes during enumeration.
+2. Call `fg_GetInterfaceAddressesIPv4()` initially and again when the callback runs. Each `CNetInterfaceAddressIPv4`
+   contains the interface name, address and mask. A missing mask defaults to `255.255.255.255`. Read `m_PeerAddress`
+   only when `m_bPointToPoint` is true. Enumeration throws `CExceptionNet` on failure.
+3. Refresh periodically if missed changes matter. The kernel can omit a notification when the subnet route stays
+   in place, and a full routing socket can drop messages.
+
+The watch requests a refresh for `RTM_NEWADDR`, `RTM_DELADDR` and truncated messages. Several requests can share one
+queued callback. A read error or socket closure requests a final refresh and stops the watch.
+
+Dropping the subscription schedules asynchronous cleanup. Await the subscription's `f_Destroy()` while the actor
+that subscribed is still alive to wait for the socket to close and the watch to release its reference to the
+callback. A suspended callback can still hold its captures after teardown returns.
 
 ### Basic TCP Socket Connection
 
