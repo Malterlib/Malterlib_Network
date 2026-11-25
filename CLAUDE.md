@@ -110,6 +110,35 @@ or concurrency limit is needed.
 Resolver destruction cancels outstanding results, destroys the c-ares channel,
 and awaits socket deregistration acknowledgements before releasing its state.
 
+### Connected Datagram Sockets
+
+On macOS and Linux, `CSocket::f_InheritDatagramHandle` adopts a connected or bound datagram socket, such as one end of
+an `AF_UNIX` `SOCK_DGRAM` pair. The interface watcher also uses this function for its routing socket.
+`SOCK_SEQPACKET` is unsupported because a receive can report a peer shutdown as an empty datagram. A pending
+socket error can stop readiness notifications, so avoid sockets that can receive asynchronous errors, such as
+a connected UDP socket whose peer may refuse a datagram.
+
+Set close-on-exec when creating the descriptor. If closing the socket already in the wrapper throws, the caller keeps
+the incoming descriptor. Otherwise the wrapper takes ownership even if setup fails. Adoption enables nonblocking I/O
+and registers the socket on the thread's current I/O loop or the shared loop if the thread has none. Use
+`CIoLoopCreateScope` to select a loop.
+
+Treat `ENetTCPState_Read` as a prompt to read. The initial notification can arrive with an empty queue. While the
+receive side is open, keep reading until `m_bReceived` is false. The receive then requests another notification.
+If you stop earlier, schedule the next read yourself because queued datagrams may cause no further notification.
+
+- `f_SendDatagram(pData, nBytes)` sends to the connected peer. A return value of `false` means the datagram was not
+  sent. Only `EAGAIN` requests write readiness. On macOS, a full Unix datagram receive buffer can cause `ENOBUFS`
+  while the sender stays writable, so a retry cannot depend on a write notification.
+- `f_ReceiveDatagram(pData, nBytes)` reads at most one datagram and omits the sender address. Pass a nonempty buffer.
+  `CDatagramReceiveResult::m_bReceived` is true even for an empty datagram. On macOS, after receive shutdown, an
+  empty queue can also return zero bytes with `m_bReceived` set. End the drain loop when shutting down the receive
+  side. `m_nBytes` counts the bytes copied. By default, excess bytes are discarded and `m_bTruncated` is set. With
+  `SO_DONTTRUNC` on macOS, excess bytes stay queued for the next read and `m_bTruncated` stays false.
+
+Other send and receive errors throw `CExceptionNet`. Windows rejects these operations. On Windows, adoption attempts
+to close the incoming handle before reporting that the operation is unsupported.
+
 ### Basic TCP Socket Connection
 
 ```cpp

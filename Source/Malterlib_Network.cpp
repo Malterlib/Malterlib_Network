@@ -598,6 +598,20 @@ namespace NMib::NNetwork
 		NMib::NSys::NNetwork::fg_StartSocket(mp_pSocket);
 	}
 
+	// Pass a socket that preserves message boundaries, such as a datagram socket or a macOS routing socket.
+	// SOCK_SEQPACKET is unsupported because a receive can report a peer shutdown as an empty datagram.
+	// On POSIX, set close-on-exec at creation to avoid racing a process launch.
+	// Adoption enables nonblocking I/O, which also affects duplicate descriptors. _fOnStateChange receives read and write readiness reports.
+	// If closing the previous socket throws, the caller keeps the new handle. Otherwise ownership transfers even if setup fails.
+	// On Windows, adoption attempts to close the new handle and throws CExceptionNet.
+	void CSocket::f_InheritDatagramHandle(void *_pSocketHandle, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		f_Close();
+
+		mp_pSocket = NMib::NSys::NNetwork::fg_InheritDatagramHandle(_pSocketHandle, fg_Move(_fOnStateChange));
+		NMib::NSys::NNetwork::fg_StartSocket(mp_pSocket);
+	}
+
 	// Retains registration and kernel connection state; only the state callback changes owner.
 	void CSocket::f_Adopt(CSocket &&_Socket, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange)
 	{
@@ -773,6 +787,29 @@ namespace NMib::NNetwork
 		fp_CheckSocket();
 
 		return NMib::NSys::NNetwork::fg_ReceiveDatagram(mp_pSocket, _Address, _pData, _DataLen);
+	}
+
+	// Send one datagram to the connected peer. On POSIX, EAGAIN and ENOBUFS return false. Only EAGAIN requests write readiness.
+	// On macOS, a Unix datagram socket can stay writable while the peer's receive buffer is full, so waiting for a write event after ENOBUFS can stall.
+	// Other send errors throw CExceptionNet. Windows does not support this overload.
+	bool CSocket::f_SendDatagram(void const *_pData, umint _DataLen)
+	{
+		fp_CheckSocket();
+
+		return NMib::NSys::NNetwork::fg_SendDatagram(mp_pSocket, _pData, _DataLen);
+	}
+
+	// Read at most one datagram without its sender address. On POSIX, EAGAIN requests read readiness and leaves m_bReceived false.
+	// Pass a nonempty buffer. On macOS, recvmsg can still return zero with an empty queue after receive shutdown, which sets m_bReceived.
+	// By default, recvmsg discards excess bytes and reports truncation. With SO_DONTTRUNC on macOS, excess bytes stay queued and m_bTruncated stays false.
+	// Other receive errors throw CExceptionNet. Windows does not support this overload.
+	CDatagramReceiveResult CSocket::f_ReceiveDatagram(void *_pData, umint _DataLen)
+	{
+		fp_CheckSocket();
+
+		DMibCheck(_DataLen != 0);
+
+		return NMib::NSys::NNetwork::fg_ReceiveDatagram(mp_pSocket, _pData, _DataLen);
 	}
 
 	NMib::NNetwork::CNetAddress CSocket::f_GetPeerAddress() const
