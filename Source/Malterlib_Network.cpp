@@ -598,6 +598,17 @@ namespace NMib::NNetwork
 		NMib::NSys::NNetwork::fg_StartSocket(mp_pSocket);
 	}
 
+	// After any existing socket closes synchronously, adoption takes ownership of the incoming handle even if setup fails. If the existing socket
+	// cannot close, the caller keeps the incoming handle. Adoption makes the socket non-blocking and reports read and write readiness through
+	// _fOnStateChange. On Windows, adoption attempts to close the incoming handle and throws an unsupported-operation error.
+	void CSocket::f_InheritDatagramHandle(void *_pSocketHandle, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		f_Close();
+
+		mp_pSocket = NMib::NSys::NNetwork::fg_InheritDatagramHandle(_pSocketHandle, fg_Move(_fOnStateChange));
+		NMib::NSys::NNetwork::fg_StartSocket(mp_pSocket);
+	}
+
 	// Retains registration and kernel connection state; only the state callback changes owner.
 	void CSocket::f_Adopt(CSocket &&_Socket, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange)
 	{
@@ -773,6 +784,27 @@ namespace NMib::NNetwork
 		fp_CheckSocket();
 
 		return NMib::NSys::NNetwork::fg_ReceiveDatagram(mp_pSocket, _Address, _pData, _DataLen);
+	}
+
+	// On POSIX, sends to the connected peer. Returns false on EAGAIN or ENOBUFS and throws CExceptionNet on other send errors. Only EAGAIN requests write
+	// readiness. On macOS, a full Unix datagram peer can cause ENOBUFS while the socket stays writable, so space becoming available produces no write-readiness
+	// edge. On Windows, a valid socket reaches the unsupported-operation error. An unopened or closed socket fails validation first.
+	bool CSocket::f_SendDatagram(void const *_pData, umint _DataLen)
+	{
+		fp_CheckSocket();
+
+		return NMib::NSys::NNetwork::fg_SendDatagram(mp_pSocket, _pData, _DataLen);
+	}
+
+	// On POSIX, consumes at most one datagram without returning the sender address and requests read readiness on EAGAIN.
+	// By default, bytes beyond _DataLen are discarded and m_bTruncated is set. With SO_DONTTRUNC on macOS, those bytes stay queued and m_bTruncated stays clear.
+	// On macOS, a zero-length receive buffer can cause m_bReceived to be set even when the queue is empty. On Windows, a valid socket reaches the
+	// unsupported-operation error. An unopened or closed socket fails validation first.
+	CDatagramReceiveResult CSocket::f_ReceiveDatagram(void *_pData, umint _DataLen)
+	{
+		fp_CheckSocket();
+
+		return NMib::NSys::NNetwork::fg_ReceiveDatagram(mp_pSocket, _pData, _DataLen);
 	}
 
 	NMib::NNetwork::CNetAddress CSocket::f_GetPeerAddress() const
