@@ -486,6 +486,59 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 		co_return {};
 	};
 
+	DMibTestSuite("Paused Reads Before Accept Do Not Time Out") -> TCFuture<void>
+	{
+		// Short enough that the peer keeps sending for several timeouts while the connection waits for acceptance.
+		constexpr fp64 c_Timeout = 1.0;
+		constexpr umint c_nSends = 30;
+		constexpr umint c_nSendBytes = 64;
+
+		TCActor<CAsyncSocketServerActor> Server = fg_ConstructActor<CAsyncSocketServerActor>();
+		auto ServerDestroy = co_await fg_AsyncDestroy(Server);
+
+		TCActor<CAsyncSocketClientActor> Client = fg_ConstructActor<CAsyncSocketClientActor>();
+		auto ClientDestroy = co_await fg_AsyncDestroy(Client);
+
+		co_await Client(&CAsyncSocketClientActor::f_SetDefaultTimeout, c_Timeout);
+
+		CAsyncSocketAdoptTestPair Pair = co_await fg_ConnectAdopted(Server, Client);
+
+		TCSharedPointer<CPeerState> pAdoptedState = fg_Construct();
+		TCSharedPointer<CPeerState> pServerState = fg_Construct();
+
+		TCActorInterface<CAsyncSocketActor> ServerSocket = co_await Pair.m_Accepted.f_Accept(fg_PeerCallbacks(pServerState, 0));
+
+		// The first delivery waits for acceptance and pauses reads, so later sends stay unread in the kernel while the peer keeps sending.
+		CStr SendErrors;
+		for (umint iSend = 0; iSend < c_nSends; ++iSend)
+		{
+			auto SendResult = co_await ServerSocket(&CAsyncSocketActor::f_SendData, fg_ZeroBytes(c_nSendBytes), uint32(0)).f_Timeout(g_Timeout, "Timed out sending").f_Wrap();
+			if (!SendResult)
+				fg_AddStrSep(SendErrors, SendResult.f_GetExceptionStr(), "; ");
+
+			co_await fg_Timeout(0.1);
+		}
+		DMibExpect(SendErrors, ==, "");
+
+		TCActorInterface<CAsyncSocketActor> AdoptedSocket = co_await Pair.m_Adopted.f_Accept(fg_PeerCallbacks(pAdoptedState, 0));
+
+		DMibExpectTrue
+			(
+				co_await fg_WaitUntil
+				(
+					[pAdoptedState]
+					{
+						return pAdoptedState->m_nReceived == uint64(c_nSends * c_nSendBytes) || pAdoptedState->m_bClosed;
+					}
+				)
+			)
+		;
+		DMibExpect(pAdoptedState->m_nReceived, ==, uint64(c_nSends * c_nSendBytes));
+		DMibExpectFalse(pAdoptedState->m_bClosed);
+
+		co_return {};
+	};
+
 	DMibTestSuite("Close After Paused Read") -> TCFuture<void>
 	{
 		constexpr umint c_nMaxUnhandledReceiveBytes = 64 * 1024;
