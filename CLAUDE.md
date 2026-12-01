@@ -135,12 +135,15 @@ for good, so adopt only sockets that don't get them, like the ones above.
 - `fg_GetInterfaceAddressesIPv4()` lists the IPv4 addresses of the host interfaces as `CNetInterfaceAddressIPv4`:
   interface name, address, mask (255.255.255.255 when the interface has none) and the peer of a point-to-point
   interface. It throws `CExceptionNet` when the interfaces can't be listed.
-- `fg_SubscribeInterfaceAddressChangesIPv4(CActorFunctorCoalesced)` resolves with a `CActorSubscription` once it
-  watches, so a subscriber that lists the addresses after subscribing misses no report. It reads a routing socket on an
-  io loop and its own actor, and calls the functor once per burst of `RTM_NEWADDR` and `RTM_DELADDR` messages; a
-  truncated message or a read error counts as a change. The coalesced functor merges the calls made while one is queued.
-  A full routing socket drops messages without telling the reader, so a subscriber that must not miss a change also
-  lists the addresses periodically. Destroying the subscription closes the socket and releases the functor.
+- `fg_SubscribeInterfaceAddressChangesIPv4(CActorFunctorCoalesced)` resolves with a `CActorSubscription` once its
+  routing socket is open, so a subscriber that lists the addresses after subscribing misses no message the socket
+  gets. It reads the socket on an io loop and its own actor, and calls the functor once per burst of `RTM_NEWADDR` and
+  `RTM_DELADDR` messages; a truncated message counts as a change. A read error or a closed socket, as when the
+  readiness registration fails after the subscription resolved, stops the watch after a last call. The coalesced
+  functor merges the calls made while one is queued.
+  The kernel can omit the message for a change that leaves an existing subnet route in place, and a full routing
+  socket drops messages without telling the reader, so a subscriber that must not miss a change also lists the
+  addresses periodically. Destroying the subscription closes the socket and releases the functor.
 
 ### Basic TCP Socket Connection
 
