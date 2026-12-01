@@ -647,6 +647,8 @@ namespace NMib::NNetwork
 		co_return co_await fg_Move(Future);
 	}
 
+	// Once the local close has started, only a failed shutdown resolves the future, and destroying the actor fails it. A later peer close, also one
+	// that paused receives held back, only finishes the shutdown, so callers that wait for the shutdown use f_CloseWithLinger.
 	NConcurrency::TCFuture<CAsyncSocketActor::CCloseInfo> CAsyncSocketActor::f_Close(EAsyncSocketStatus _Status, NStr::CStr _Reason)
 	{
 		if (f_IsDestroyed())
@@ -678,6 +680,10 @@ namespace NMib::NNetwork
 		// The socket is gone, so queued messages and unsent data can never complete. Fail their promises instead of leaving them unresolved forever.
 		m_PendingMessages.f_Clear();
 		m_OutgoingDataPromises.clear();
+
+		// Without a socket, segments held for a pending receive handler can never be delivered, so release their buffers now.
+		m_PausedSegments.f_Clear();
+		m_bReceivePaused = false;
 
 		// Disconnected actors may remain referenced; release buffers now unless kernel operations still pin them.
 		if (m_nSendOpsInFlight)
@@ -947,7 +953,9 @@ namespace NMib::NNetwork
 		}
 
 		// Keep draining any remaining socket after disconnect and discard its payload. Releasing held buffers frees the receive window so shutdown
-		// can finish while receive handlers are pending.
+		// can finish while receive handlers are pending. Readiness reads drain until the socket would block in every state, as on master, and the
+		// reader outpaces a peer, so this drain ends promptly although f_CloseWithLinger starts its linger timer after it. As on master, a marker
+		// that an active upgrade check finds stops reads also after a close, and the linger time then bounds the shutdown.
 		if (Internal.m_pSocket)
 			fp_ResumeReceive();
 	}
@@ -1073,6 +1081,8 @@ namespace NMib::NNetwork
 			}
 			catch (NNetwork::CExceptionNet const &_Error)
 			{
+				// A send error ends the connection and drops the data still unread in the socket, also while reads are paused: a peer whose close
+				// fails our sends has ended the exchange, and keeping receives open after a send error would be half-close support (Mal-258).
 				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket exception: {}", _Error.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
 				bDisconnected = true;
 			}
@@ -1419,8 +1429,8 @@ namespace NMib::NNetwork
 			return;
 
 		// New segments must follow held segments to preserve stream order even if the receive limit allows delivery again. This includes the
-		// terminal segment, which can release the close notification.
-		if (!_bHeldOnly && (Internal.f_IsReceivePaused() || !Internal.m_PausedSegments.f_IsEmpty()))
+		// terminal segment, which can release the close notification. Segments that arrive after a fatal close removed the socket are dropped below.
+		if (!_bHeldOnly && Internal.m_pSocket && (Internal.f_IsReceivePaused() || !Internal.m_PausedSegments.f_IsEmpty()))
 		{
 			Internal.m_bReceivePaused = true;
 			Internal.m_PausedSegments.f_Insert(fg_Move(_Segment));
@@ -1453,6 +1463,8 @@ namespace NMib::NNetwork
 		}
 
 		// Deliver buffered bytes first; shared segments retain their kernel buffer, while disconnected drains drop them.
+		// Shared resolution only wraps pass-through bytes and must not throw, also when a receive handler replays paused segments. A transport
+		// that processes the bytes, as TLS does, returns false here and resolves them in the guarded loop below.
 		if (!bTerminal && !_bHeldOnly)
 		{
 			NSys::CIoCompletion SharedResult;
@@ -1529,6 +1541,8 @@ namespace NMib::NNetwork
 		umint DeliverySize = fg_Max(Internal.m_FramentationSize, umint(4096));
 		bool bResolvedSegment = _bHeldOnly;
 		bool bError = false;
+		bool bResolveFailed = false;
+		NStr::CStr ResolveError;
 
 		for (;;)
 		{
@@ -1547,26 +1561,44 @@ namespace NMib::NNetwork
 
 			NSys::CIoCompletion Result;
 			bool bProduced;
-			if (!bResolvedSegment)
-			{
-				bProduced = Internal.m_pCompletionIo->f_ResolveReceiveSegment
-					(
-						Segment
-						, Internal.m_ReceiveData.f_GetArray() + Internal.m_nReceiveFill
-						, Capacity - Internal.m_nReceiveFill
-						, Result
-					)
-				;
-				bResolvedSegment = true;
 
-				if (bProduced && Result.m_Status == NSys::EIoCompletionStatus::mc_Error)
+			// Replays of held segments run in a receive handler's coroutine, which must not throw. A failed TLS read throws when the alert it
+			// sends fails, as after a peer reset, and ends the connection as the readiness read loop does.
+			try
+			{
+				if (!bResolvedSegment)
 				{
-					bError = true;
-					break;
+					bProduced = Internal.m_pCompletionIo->f_ResolveReceiveSegment
+						(
+							Segment
+							, Internal.m_ReceiveData.f_GetArray() + Internal.m_nReceiveFill
+							, Capacity - Internal.m_nReceiveFill
+							, Result
+						)
+					;
+					bResolvedSegment = true;
+
+					if (bProduced && Result.m_Status == NSys::EIoCompletionStatus::mc_Error)
+					{
+						bError = true;
+						break;
+					}
 				}
+				else
+					bProduced = Internal.m_pCompletionIo->f_ResolveHeld(Internal.m_ReceiveData.f_GetArray() + Internal.m_nReceiveFill, Capacity - Internal.m_nReceiveFill, Result);
 			}
-			else
-				bProduced = Internal.m_pCompletionIo->f_ResolveHeld(Internal.m_ReceiveData.f_GetArray() + Internal.m_nReceiveFill, Capacity - Internal.m_nReceiveFill, Result);
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				bResolveFailed = true;
+				ResolveError = _Exception.f_GetErrorStr();
+				break;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				bResolveFailed = true;
+				ResolveError = _Exception.f_GetErrorStr();
+				break;
+			}
 
 			if (!bProduced || !Result.m_nBytes)
 				break;
@@ -1611,6 +1643,12 @@ namespace NMib::NNetwork
 		if (bError)
 		{
 			fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, "Socket receive failed", true, EAsyncSocketCloseOrigin_Remote);
+			return;
+		}
+
+		if (bResolveFailed)
+		{
+			fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", ResolveError), true, EAsyncSocketCloseOrigin_Remote);
 			return;
 		}
 
@@ -1775,8 +1813,10 @@ namespace NMib::NNetwork
 	}
 
 	// Before acceptance, pause at the next receive check once a delivery is deferred to limit how much data a peer can make the connection buffer.
-	// A completion segment can produce several deliveries before that check. An active upgrade check still needs to read. After disconnect,
-	// reading must also continue so local shutdown can observe the peer's close.
+	// A completion segment can produce several deliveries before that check. An active upgrade check still needs to read, so the data it passes
+	// on before acceptance isn't bounded, as on master: an upgrade check must decide within the length of its marker. After disconnect,
+	// reading must also continue so local shutdown can observe the peer's close. The receive limit also pauses the handshake of an upgrade, since
+	// pending handlers must not wait for later data, so a handler must not wait for an upgrade it starts while its own data counts against the limit.
 	bool CAsyncSocketActor::CInternal::f_IsReceivePaused() const
 	{
 		if (m_State == EState_Disconnected)
@@ -1807,6 +1847,8 @@ namespace NMib::NNetwork
 		if (!HandleResult)
 			DMibLogWithCategory(Mib/Network, Debug, "Handling received data failed: {}", HandleResult.f_GetExceptionStr());
 
+		// Resuming reads here can run the upgrade check, which must not throw: the read loop only turns network and cryptography errors into a
+		// disconnect.
 		if (!f_IsDestroyed())
 			fp_ReceiveHandled(nBytes);
 
@@ -1832,7 +1874,9 @@ namespace NMib::NNetwork
 			return;
 
 		Internal.m_bReceivePaused = false;
+		Internal.f_OnReceivedData(); // The receive idle time starts over when reads resume.
 
+		// The held segments fit in the receive window of the stream, so moving the rest back when reads pause again stays cheap.
 		auto PausedSegments = fg_Move(Internal.m_PausedSegments);
 		for (umint iSegment = 0; iSegment < PausedSegments.f_GetLen(); ++iSegment)
 		{
@@ -1996,13 +2040,15 @@ namespace NMib::NNetwork
 	void CAsyncSocketActor::fp_StopDeferring()
 	{
 		auto &Internal = *mp_pInternal;
-		Internal.m_bDeferringCallbacks = false;
 		if (Internal.m_Callbacks.m_fOnReceiveData)
 		{
-			for (auto &Message : Internal.m_DeferredOnReciveData)
-				Internal.f_CallOnReceiveData(fg_Move(Message));
+			// Receive stays paused while callbacks are deferred, so a handler that completes inline can't resume reads and deliver newer data ahead
+			// of the remaining deferred data. A delivery added while dispatching is dispatched in order.
+			for (umint iMessage = 0; iMessage < Internal.m_DeferredOnReciveData.f_GetLen(); ++iMessage)
+				Internal.f_CallOnReceiveData(fg_Move(Internal.m_DeferredOnReciveData[iMessage]));
 			Internal.m_DeferredOnReciveData.f_Clear();
 		}
+		Internal.m_bDeferringCallbacks = false;
 		if (Internal.m_Callbacks.m_fOnClose && Internal.m_bOnCloseCalled)
 			Internal.m_Callbacks.m_fOnClose.f_CallDiscard(Internal.m_DeferredNotifyClose.m_Status, Internal.m_DeferredNotifyClose.m_Message, Internal.m_DeferredNotifyClose.m_Origin);
 	}
@@ -2122,7 +2168,9 @@ namespace NMib::NNetwork
 		if (!Internal.m_pSocket || !Internal.m_pSocket->f_IsValid() || f_IsDestroyed())
 			return;
 
-		// A close report can overtake unread data while reads are paused.
+		// A close report can overtake unread data while reads are paused. A held close waits for the pending receive handlers to finish, and the
+		// socket doesn't bound how long they take: a consumer whose handlers can stall, such as on a peer that stops reading, bounds them itself.
+		// This includes a handler that awaits a send on this socket, since a held close doesn't fail the pending sends.
 		if (Internal.m_bReceivePaused && !Internal.f_GetCompletionIoReceive())
 		{
 			NNetwork::ENetTCPState HeldStates = NNetwork::ENetTCPState_Read | NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed;
@@ -2228,7 +2276,8 @@ namespace NMib::NNetwork
 							if (Result.m_nBytes == 0 && !Result.m_bSentNetwork && !Result.m_bReceivedNetwork)
 							{
 								// With receive limiting enabled, combine short reads while handlers are pending to reduce callback traffic.
-								// The last handler to finish flushes a partial buffer, so waiting for those bytes in a handler can stall delivery.
+								// The last handler to finish flushes a partial buffer, so waiting for those bytes in a handler can stall delivery. A short message
+								// also waits for the handlers already running, so with a limit a handler that takes long delays later deliveries.
 								if (!Internal.f_IsGatheringReceive())
 									Internal.f_DeliverReceiveBuffer();
 								break;
@@ -2483,7 +2532,10 @@ namespace NMib::NNetwork
 	{
 		if (m_State == EState_Connected)
 		{
-			if (m_TimeoutReceivedData.f_GetTime() > m_Timeout)
+			// Reads paused for pending receive handlers or acceptance leave the peer's data unread, so the receive idle time counts only while reads run.
+			// Reads that run without data mean an idle peer, even one that waits for a reply to data still awaiting acceptance or a handler, so a
+			// reader must accept and handle data within the timeout.
+			if (!m_bReceivePaused && m_TimeoutReceivedData.f_GetTime() > m_Timeout)
 				m_pThis->fp_Disconnect(EAsyncSocketStatus_Timeout, NStr::fg_Format("Timeout({}) receiving data", m_Timeout), true, EAsyncSocketCloseOrigin_Local);
 
 			if (m_nOutgoingQueuedBytes)
