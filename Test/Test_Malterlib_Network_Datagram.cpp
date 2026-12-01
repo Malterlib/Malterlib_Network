@@ -16,10 +16,12 @@ using namespace NMib::NNetwork;
 using namespace NMib::NStorage;
 using namespace NMib::NStr;
 
+#ifndef DPlatformFamily_Windows
 namespace
 {
 	fp64 g_Timeout = 30.0 * NMib::NTest::gc_TimeoutMultiplier;
 }
+#endif
 
 struct CDatagram_Tests : public NMib::NTest::CTest
 {

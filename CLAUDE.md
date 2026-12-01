@@ -112,16 +112,20 @@ and awaits socket deregistration acknowledgements before releasing its state.
 
 `CSocket::f_InheritDatagramHandle` takes over a datagram socket descriptor, such as one end of an `AF_UNIX`
 `SOCK_DGRAM` socket pair or a routing socket, makes it non-blocking and registers it on the io loop of the thread or
-the current `CIoLoopCreateScope`. It owns the descriptor also when it throws. Its state callback reports
+the current `CIoLoopCreateScope`. It first closes a socket the wrapper already holds; if that close throws, the caller
+keeps the descriptor, and otherwise it owns the descriptor also when it throws. Its state callback reports
 `ENetTCPState_Read` when a datagram is waiting, edge triggered like the other sockets: readiness is reported again only
-after a receive finds no datagram, so a reader that stops with datagrams left continues on its own.
+after a receive finds no datagram, so a reader that stops with datagrams left continues on its own. An asynchronous
+socket error, such as the one a connected UDP socket gets when a datagram reaches a closed port, can end readiness
+for good, so adopt only sockets that don't get them, like the ones above.
 
 - `f_SendDatagram(pData, nBytes)` sends to the connected peer and returns false when the socket can't take the
   datagram now, which the caller treats as a dropped datagram. Only `EAGAIN` requests write readiness: macOS reports a
   full receive buffer of a unix datagram peer as `ENOBUFS` while the socket stays writable.
 - `f_ReceiveDatagram(pData, nBytes)` returns a `CDatagramReceiveResult`: `m_bReceived` is false when nothing was
   waiting, so an empty datagram is told apart from none, and `m_bTruncated` reports a datagram longer than the buffer,
-  whose rest is discarded.
+  whose rest is discarded. The buffer must not be empty, since macOS can report a receive into one as received when
+  nothing was waiting.
 - Other errors throw `CExceptionNet`. Windows doesn't support these yet and throws.
 
 ### Interface Addresses
