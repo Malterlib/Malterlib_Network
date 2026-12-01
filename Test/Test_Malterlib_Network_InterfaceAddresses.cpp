@@ -4,7 +4,6 @@
 #include <Mib/Core/Core>
 #include <Mib/Test/Test>
 #include <Mib/Network/InterfaceAddresses>
-#include <Mib/Concurrency/Actor/Timer>
 
 using namespace NMib;
 using namespace NMib::NConcurrency;
@@ -55,13 +54,11 @@ void CInterfaceAddresses_Tests::f_DoTests()
 	{
 		// Changing host interface addresses requires root, so the test leaves the addresses alone.
 		TCActor<CActor> Subscriber = fg_Construct();
-		TCSharedPointer<NAtomic::TCAtomic<umint>> pChanges = fg_Construct(umint(0));
 		TCSharedPointer<int32> pCaptured = fg_Construct(0);
 		umint nOwnReferences = pCaptured.f_GetRefCount();
 
-		CActorFunctorCoalesced fOnChange = g_ActorFunctorCoalesced(Subscriber) / [pChanges, pCaptured]() -> TCFuture<void>
+		CActorFunctorCoalesced fOnChange = g_ActorFunctorCoalesced(Subscriber) / [pCaptured]() -> TCFuture<void>
 			{
-				pChanges->f_FetchAdd(1);
 				co_return {};
 			}
 		;
@@ -71,10 +68,7 @@ void CInterfaceAddresses_Tests::f_DoTests()
 #ifdef DPlatformFamily_macOS
 		DMibAssert(SubscribeResult ? CStr() : SubscribeResult.f_GetExceptionStr(), ==, "");
 
-		co_await fg_Timeout(0.5);
-		umint nChangesWhileSubscribed = pChanges->f_Load();
-		DMibExpect(nChangesWhileSubscribed, ==, 0);
-
+		// The host can add or remove addresses during the test, so the number of changes reported is not checked.
 		co_await (*SubscribeResult)->f_Destroy();
 
 		umint nReferencesAfterDestroy = pCaptured.f_GetRefCount();
