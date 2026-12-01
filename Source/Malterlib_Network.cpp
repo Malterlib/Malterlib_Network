@@ -798,11 +798,13 @@ namespace NMib::NNetwork
 
 	// On POSIX, consumes at most one datagram without returning the sender address and requests read readiness on EAGAIN.
 	// By default, bytes beyond _DataLen are discarded and m_bTruncated is set. With SO_DONTTRUNC on macOS, those bytes stay queued and m_bTruncated stays clear.
-	// On macOS, a zero-length receive buffer can cause m_bReceived to be set even when the queue is empty. On Windows, a valid socket reaches the
-	// unsupported-operation error. An unopened or closed socket fails validation first.
+	// The buffer must not be empty, because on macOS a zero-length receive can set m_bReceived even when the queue is empty. On Windows, a valid
+	// socket reaches the unsupported-operation error. An unopened or closed socket fails validation first.
 	CDatagramReceiveResult CSocket::f_ReceiveDatagram(void *_pData, umint _DataLen)
 	{
 		fp_CheckSocket();
+
+		DMibCheck(_DataLen != 0);
 
 		return NMib::NSys::NNetwork::fg_ReceiveDatagram(mp_pSocket, _pData, _DataLen);
 	}
