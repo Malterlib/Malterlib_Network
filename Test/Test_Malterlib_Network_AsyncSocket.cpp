@@ -117,6 +117,34 @@ namespace
 		bool m_bReceivedData = false;
 	};
 
+	// Reports the peer's close as an abnormal close without a read report, and fails every read after it, as a socket reset by its peer does,
+	// or as a TLS socket whose final record is broken does.
+	struct CFailReadAfterCloseSocket : CForwardingSocket
+	{
+		using CForwardingSocket::CForwardingSocket;
+
+		void f_AsyncConnect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress) override;
+		void f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+		CSocketOperationResult f_Receive(void *_pData, umint _nBytes) override;
+
+		NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> f_FailReadsAfterClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange);
+
+		TCSharedPointer<NAtomic::TCAtomic<bool>> m_pCloseReported = fg_Construct(false);
+		TCSharedPointer<NAtomic::TCAtomic<umint>> m_pEmptyReads = fg_Construct(0); // Reads that found no data, which end a read pass
+		bool m_bCryptographyError = false;
+	};
+
+	// Drops read reports until the peer's close is reported, so the actor reads everything the peer sent in the call that reports the close.
+	struct CReadAtCloseSocket : CForwardingSocket
+	{
+		using CForwardingSocket::CForwardingSocket;
+
+		void f_AsyncConnect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress) override;
+		void f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+
+		static NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> fs_ReadAtClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange);
+	};
+
 	CForwardingSocket::CForwardingSocket(TCUniquePointer<ICSocket> &&_pSocket)
 		: m_pSocket(fg_Move(_pSocket))
 	{
@@ -381,6 +409,82 @@ namespace
 		return false;
 	}
 
+	void CFailReadAfterCloseSocket::f_AsyncConnect
+		(
+			CNetAddress const &_Address
+			, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange
+			, CNetAddress const &_BindAddress
+		)
+	{
+		m_pSocket->f_AsyncConnect(_Address, f_FailReadsAfterClose(fg_Move(_fOnStateChange)), _BindAddress);
+	}
+
+	void CFailReadAfterCloseSocket::f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		m_pSocket->f_SetOnStateChange(f_FailReadsAfterClose(fg_Move(_fOnStateChange)));
+	}
+
+	CSocketOperationResult CFailReadAfterCloseSocket::f_Receive(void *_pData, umint _nBytes)
+	{
+		if (m_pCloseReported->f_Load())
+		{
+			if (m_bCryptographyError)
+				DMibErrorCryptography("Broken final record from the test socket");
+
+			DMibErrorNet("Connection reset by the test socket");
+		}
+
+		CSocketOperationResult Result = m_pSocket->f_Receive(_pData, _nBytes);
+		if (Result.m_nBytes == 0 && !Result.m_bSentNetwork && !Result.m_bReceivedNetwork)
+			m_pEmptyReads->f_FetchAdd(1);
+
+		return Result;
+	}
+
+	auto CFailReadAfterCloseSocket::f_FailReadsAfterClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+		-> NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)>
+	{
+		return [pCloseReported = m_pCloseReported, fOnStateChange = fg_Move(_fOnStateChange)](ENetTCPState _StateAdded) mutable
+			{
+				ENetTCPState State = _StateAdded;
+				if (State & (ENetTCPState_Closed | ENetTCPState_RemoteClosed))
+				{
+					pCloseReported->f_Store(true);
+					State = ENetTCPState_Closed;
+				}
+
+				if (State && fOnStateChange)
+					fOnStateChange(State);
+			}
+		;
+	}
+
+	void CReadAtCloseSocket::f_AsyncConnect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress)
+	{
+		m_pSocket->f_AsyncConnect(_Address, fs_ReadAtClose(fg_Move(_fOnStateChange)), _BindAddress);
+	}
+
+	void CReadAtCloseSocket::f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		m_pSocket->f_SetOnStateChange(fs_ReadAtClose(fg_Move(_fOnStateChange)));
+	}
+
+	auto CReadAtCloseSocket::fs_ReadAtClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) -> NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)>
+	{
+		return [fOnStateChange = fg_Move(_fOnStateChange)](ENetTCPState _StateAdded) mutable
+			{
+				ENetTCPState State = _StateAdded;
+				if (State & (ENetTCPState_Closed | ENetTCPState_RemoteClosed))
+					State = State | ENetTCPState_Read;
+				else
+					State = State & ~ENetTCPState_Read;
+
+				if (State && fOnStateChange)
+					fOnStateChange(State);
+			}
+		;
+	}
+
 	auto CCompletionAfterReadSocket::f_HoldReadUntilClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
 		-> NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)>
 	{
@@ -500,6 +604,8 @@ private:
 	bool fp_WaitForCondition(TCFunction<bool ()> const &_fPredicate);
 	void fp_TestUpgradeCheckDeferredBytes();
 	void fp_TestUpgradeCheckRemoteCloseFlush();
+	void fp_TestUpgradeCheckFailedFinalRead(bool _bCryptographyError);
+	void fp_TestUpgradeCheckThrowsAtClose();
 	void fp_TestDeferredBytesBeforeAcceptClose();
 	void fp_TestImp
 		(
@@ -609,6 +715,9 @@ void CAsyncSocket_Tests::f_DoTests()
 		}
 		fp_TestUpgradeCheckDeferredBytes();
 		fp_TestUpgradeCheckRemoteCloseFlush();
+		fp_TestUpgradeCheckFailedFinalRead(false);
+		fp_TestUpgradeCheckFailedFinalRead(true);
+		fp_TestUpgradeCheckThrowsAtClose();
 		fp_TestDeferredBytesBeforeAcceptClose();
 		fp_TestUpgradeToSSL();
 		fp_TestUpgradeToSSL(true);
@@ -1817,6 +1926,391 @@ void CAsyncSocket_Tests::fp_TestUpgradeCheckRemoteCloseFlush()
 		DMibExpect(pState->m_bServerReceivedPartial, ==, true);
 		DMibExpect(pState->m_bServerClosed, ==, true);
 		DMibExpect(pState->m_ServerBuffer, ==, CStr("STAR"));
+	}
+}
+
+void CAsyncSocket_Tests::fp_TestUpgradeCheckFailedFinalRead(bool _bCryptographyError)
+{
+	DMibTestPath(_bCryptographyError ? "Upgrade Check Failed Final Read With Cryptography Error" : "Upgrade Check Failed Final Read");
+
+	CActorRunLoopTestHelper RunLoopHelper;
+	struct CFailedFinalReadState
+	{
+		CMutual m_Lock;
+		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
+		TCActorInterface<CAsyncSocketActor> m_ClientSocket;
+		CStr m_ClientBuffer;
+		CStr m_ClientBufferAtClose;
+		umint m_nEmptyReadsAtCheck = 0;
+		bool m_bServerAccepted = false;
+		bool m_bClientCheckWaiting = false;
+		bool m_bClientClosed = false;
+	};
+
+	TCSharedPointerSupportWeak<CFailedFinalReadState> pState = fg_Construct();
+	TCWeakPointer<CFailedFinalReadState> pStateWeak = pState;
+	TCSharedPointer<NAtomic::TCAtomic<umint>> pEmptyReads = fg_Construct(0);
+	auto fTextBuffer = [](CStr const &_Text)
+		{
+			CIOByteVector Buffer;
+			Buffer.f_Insert((uint8 const *)_Text.f_GetStr(), _Text.f_GetLen());
+			return CSharedByteVector(fg_Move(Buffer));
+		}
+	;
+	auto fWaitForCondition = [&](auto const &_fCondition)
+		{
+			NTime::CStopwatch Stopwatch;
+			Stopwatch.f_Start();
+			while (true)
+			{
+				if (_fCondition())
+					return false;
+
+				RunLoopHelper.m_pRunLoop->f_WaitOnceTimeout(0.05);
+				if (Stopwatch.f_GetTime() > g_Timeout)
+					return true;
+			}
+		}
+	;
+
+	TCActor<CAsyncSocketServerActor> ServerActor = fg_ConstructActor<CAsyncSocketServerActor>();
+	TCActor<CAsyncSocketClientActor> ClientActor = fg_ConstructActor<CAsyncSocketClientActor>();
+	auto Cleanup = g_OnScopeExit / [&]
+		{
+			pState->m_ClientSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			pState->m_ServerSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ClientActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ServerActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
+
+	FAsyncSocketUpgradeCheckFactory fCheckUpgradeFactory = [pStateWeak, pEmptyReads]() -> FAsyncSocketUpgradeCheck
+		{
+			return [pStateWeak, pEmptyReads](CPagedByteVector const &_Data) -> CAsyncSocketUpgradeCheckResult
+				{
+					CAsyncSocketUpgradeCheckResult Result = fs_CheckUpgradeMessage(_Data, "STARTTLS");
+
+					if (Result.m_Result == EAsyncSocketUpgradeCheckResult_MoreDataNeeded && !Result.m_nBytesConsumed && _Data.f_GetLen() == CStr("STAR").f_GetLen())
+					{
+						if (auto pState = pStateWeak.f_Lock())
+						{
+							DMibLock(pState->m_Lock);
+							pState->m_bClientCheckWaiting = true;
+							pState->m_nEmptyReadsAtCheck = pEmptyReads->f_Load();
+						}
+					}
+
+					return Result;
+				}
+			;
+		}
+	;
+	ClientActor(&CAsyncSocketClientActor::f_SetDefaultUpgradeCheckFactory, fCheckUpgradeFactory).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	CAsyncSocketServerCallbacks ServerCallbacks;
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+		{
+			auto Socket = co_await _Connection.f_Accept(CAsyncSocketCallbacks());
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
+			}
+
+			co_return {};
+		}
+	;
+
+	CNetAddressTCPv4 ListenAddress;
+	ListenAddress.f_SetLocalhost();
+	ListenAddress.m_Port = 0;
+	auto ListenResult = ServerActor
+		(
+			&CAsyncSocketServerActor::f_StartListenAddress
+			, fg_CreateVector<CNetAddress>(ListenAddress)
+			, ENetFlag_None
+			, fg_Move(ServerCallbacks)
+			, CSocket_TCP::fs_GetFactory()
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	auto CleanupListen = g_OnScopeExit / [&]
+		{
+			ListenResult.m_Subscription.f_Clear();
+		}
+	;
+	DMibExpect(ListenResult.m_ListenPorts.f_GetLen(), ==, 1)(NTest::ETest_FailAndStop);
+
+	FVirtualSocketFactory fClientFactory = [fFactory = CSocket_TCP::fs_GetFactory(), _bCryptographyError, pEmptyReads](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+		{
+			TCUniquePointer<CFailReadAfterCloseSocket> pSocket = fg_Construct(fFactory(_Hostname));
+			pSocket->m_bCryptographyError = _bCryptographyError;
+			pSocket->m_pEmptyReads = pEmptyReads;
+			return fg_Move(pSocket);
+		}
+	;
+
+	CAsyncSocketNewClientConnection NewClientConnection = ClientActor
+		(
+			&CAsyncSocketClientActor::f_Connect
+			, CStr("localhost")
+			, CStr()
+			, ENetAddressType_TCPv4
+			, ListenResult.m_ListenPorts[0]
+			, fClientFactory
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+
+	CAsyncSocketCallbacks ClientCallbacks;
+	ClientCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak](CSharedByteVector _Data) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ClientBuffer.f_AddStr((ch8 const *)_Data.f_GetArray(), _Data.f_GetLen());
+			}
+
+			co_return {};
+		}
+	;
+	ClientCallbacks.m_fOnClose = g_ActorFunctor / [pStateWeak](EAsyncSocketStatus _Status, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ClientBufferAtClose = pState->m_ClientBuffer;
+				pState->m_bClientClosed = true;
+			}
+
+			co_return {};
+		}
+	;
+	pState->m_ClientSocket = NewClientConnection.f_Accept(fg_Move(ClientCallbacks)).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	bool bAcceptTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bServerAccepted;
+			}
+		)
+	;
+	DMibExpectFalse(bAcceptTimedOut)(NTest::ETest_FailAndStop);
+
+	pState->m_ServerSocket(&CAsyncSocketActor::f_SendData, fTextBuffer("STAR"), 0).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	bool bCheckTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bClientCheckWaiting && pEmptyReads->f_Load() > pState->m_nEmptyReadsAtCheck;
+			}
+		)
+	;
+	DMibExpectFalse(bCheckTimedOut)(NTest::ETest_FailAndStop);
+
+	// The client's read pass that buffered the marker has ended, so only the read after the close report fails.
+	pState->m_ServerSocket(&CAsyncSocketActor::f_Close, EAsyncSocketStatus_NormalClosure, CStr("Done")).f_DiscardResult();
+
+	bool bCloseTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bClientClosed;
+			}
+		)
+	;
+	DMibExpectFalse(bCloseTimedOut);
+	{
+		DMibLock(pState->m_Lock);
+		DMibExpect(pState->m_ClientBufferAtClose, ==, CStr("STAR"));
+	}
+}
+
+void CAsyncSocket_Tests::fp_TestUpgradeCheckThrowsAtClose()
+{
+	DMibTestPath("Upgrade Check Throws At Close");
+
+	CActorRunLoopTestHelper RunLoopHelper;
+	struct CCheckThrowsState
+	{
+		CMutual m_Lock;
+		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
+		TCActorInterface<CAsyncSocketActor> m_ClientSocket;
+		CStr m_ClientBuffer;
+		bool m_bServerAccepted = false;
+		bool m_bClientCheckThrew = false;
+		bool m_bClientClosed = false;
+	};
+
+	TCSharedPointerSupportWeak<CCheckThrowsState> pState = fg_Construct();
+	TCWeakPointer<CCheckThrowsState> pStateWeak = pState;
+	auto fTextBuffer = [](CStr const &_Text)
+		{
+			CIOByteVector Buffer;
+			Buffer.f_Insert((uint8 const *)_Text.f_GetStr(), _Text.f_GetLen());
+			return CSharedByteVector(fg_Move(Buffer));
+		}
+	;
+	auto fWaitForCondition = [&](auto const &_fCondition)
+		{
+			NTime::CStopwatch Stopwatch;
+			Stopwatch.f_Start();
+			while (true)
+			{
+				if (_fCondition())
+					return false;
+
+				RunLoopHelper.m_pRunLoop->f_WaitOnceTimeout(0.05);
+				if (Stopwatch.f_GetTime() > g_Timeout)
+					return true;
+			}
+		}
+	;
+
+	TCActor<CAsyncSocketServerActor> ServerActor = fg_ConstructActor<CAsyncSocketServerActor>();
+	TCActor<CAsyncSocketClientActor> ClientActor = fg_ConstructActor<CAsyncSocketClientActor>();
+	auto Cleanup = g_OnScopeExit / [&]
+		{
+			pState->m_ClientSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			pState->m_ServerSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ClientActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ServerActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
+
+	// Holds the first four bytes and rejects the stream on the fifth.
+	FAsyncSocketUpgradeCheckFactory fCheckUpgradeFactory = [pStateWeak]() -> FAsyncSocketUpgradeCheck
+		{
+			return [pStateWeak](CPagedByteVector const &_Data) -> CAsyncSocketUpgradeCheckResult
+				{
+					if (_Data.f_GetLen() < CStr("STARX").f_GetLen())
+						return {};
+
+					if (auto pState = pStateWeak.f_Lock())
+					{
+						DMibLock(pState->m_Lock);
+						pState->m_bClientCheckThrew = true;
+					}
+
+					DMibErrorNet("Rejected by the test upgrade check");
+				}
+			;
+		}
+	;
+	ClientActor(&CAsyncSocketClientActor::f_SetDefaultUpgradeCheckFactory, fCheckUpgradeFactory).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	CAsyncSocketServerCallbacks ServerCallbacks;
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+		{
+			auto Socket = co_await _Connection.f_Accept(CAsyncSocketCallbacks());
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
+			}
+
+			co_return {};
+		}
+	;
+
+	CNetAddressTCPv4 ListenAddress;
+	ListenAddress.f_SetLocalhost();
+	ListenAddress.m_Port = 0;
+	auto ListenResult = ServerActor
+		(
+			&CAsyncSocketServerActor::f_StartListenAddress
+			, fg_CreateVector<CNetAddress>(ListenAddress)
+			, ENetFlag_None
+			, fg_Move(ServerCallbacks)
+			, CSocket_TCP::fs_GetFactory()
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	auto CleanupListen = g_OnScopeExit / [&]
+		{
+			ListenResult.m_Subscription.f_Clear();
+		}
+	;
+	DMibExpect(ListenResult.m_ListenPorts.f_GetLen(), ==, 1)(NTest::ETest_FailAndStop);
+
+	FVirtualSocketFactory fClientFactory = [fFactory = CSocket_TCP::fs_GetFactory()](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+		{
+			return fg_Construct<CReadAtCloseSocket>(fFactory(_Hostname));
+		}
+	;
+
+	CAsyncSocketNewClientConnection NewClientConnection = ClientActor
+		(
+			&CAsyncSocketClientActor::f_Connect
+			, CStr("localhost")
+			, CStr()
+			, ENetAddressType_TCPv4
+			, ListenResult.m_ListenPorts[0]
+			, fClientFactory
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+
+	CAsyncSocketCallbacks ClientCallbacks;
+	ClientCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak](CSharedByteVector _Data) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ClientBuffer.f_AddStr((ch8 const *)_Data.f_GetArray(), _Data.f_GetLen());
+			}
+
+			co_return {};
+		}
+	;
+	ClientCallbacks.m_fOnClose = g_ActorFunctor / [pStateWeak](EAsyncSocketStatus _Status, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_bClientClosed = true;
+			}
+
+			co_return {};
+		}
+	;
+	pState->m_ClientSocket = NewClientConnection.f_Accept(fg_Move(ClientCallbacks)).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	bool bAcceptTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bServerAccepted;
+			}
+		)
+	;
+	DMibExpectFalse(bAcceptTimedOut)(NTest::ETest_FailAndStop);
+
+	pState->m_ServerSocket(&CAsyncSocketActor::f_SendData, fTextBuffer("STARX"), 0).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+	pState->m_ServerSocket(&CAsyncSocketActor::f_Close, EAsyncSocketStatus_NormalClosure, CStr("Done")).f_DiscardResult();
+
+	bool bCloseTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bClientClosed;
+			}
+		)
+	;
+	DMibExpectFalse(bCloseTimedOut);
+	{
+		DMibLock(pState->m_Lock);
+		DMibExpectTrue(pState->m_bClientCheckThrew);
+		DMibExpect(pState->m_ClientBuffer, ==, CStr());
 	}
 }
 

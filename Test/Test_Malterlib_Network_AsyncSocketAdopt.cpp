@@ -37,6 +37,7 @@ namespace
 	{
 		TCVector<TCPromise<void>> m_HeldReceives;
 		CStr m_Received;
+		CStr m_ReceivedAtClose;
 		uint64 m_nReceived = 0;
 		bool m_bHoldReceives = false;
 		bool m_bClosed = false;
@@ -64,6 +65,7 @@ namespace
 		;
 		Callbacks.m_fOnClose = g_ActorFunctor / [_pState](EAsyncSocketStatus _Reason, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
 			{
+				_pState->m_ReceivedAtClose = _pState->m_Received;
 				_pState->m_bClosed = true;
 				co_return {};
 			}
@@ -363,6 +365,7 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 
 		auto Listen = co_await Server(&CAsyncSocketServerActor::f_StartListenAddress, fg_CreateVector(Address), ENetFlag_None, fg_Move(ServerCallbacks), nullptr);
 
+		umint nClosed = 0;
 		umint nComplete = 0;
 		for (umint iConnection = 0; iConnection < c_nConnections; ++iConnection)
 		{
@@ -399,7 +402,7 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 			TCSharedPointer<CPeerState> pState = fg_Construct();
 			TCActorInterface<CAsyncSocketActor> Socket = co_await Accepted.f_Accept(fg_PeerCallbacks(pState, 0));
 
-			co_await fg_WaitUntil
+			bool bClosed = co_await fg_WaitUntil
 				(
 					[pState]
 					{
@@ -407,12 +410,16 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 					}
 				)
 			;
-			if (pState->m_Received == "last")
+			if (bClosed)
+				++nClosed;
+
+			if (pState->m_ReceivedAtClose == "last")
 				++nComplete;
 
 			co_await Socket.f_Destroy();
 		}
 
+		DMibExpect(nClosed, ==, c_nConnections);
 		DMibExpect(nComplete, ==, c_nConnections);
 
 		co_return {};
