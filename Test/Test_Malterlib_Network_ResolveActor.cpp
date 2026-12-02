@@ -329,6 +329,7 @@ namespace
 						, NContainer::TCVector<NStr::CStr> const &_Operations
 						, NLog::CLogLocationTag const &_Loc
 					)
+					noexcept
 					{
 						if (_Message.f_Find("Unobserved exception in future") >= 0 && _Message.f_Find("Lookup cancelled") >= 0)
 							pState->m_nUnobservedCancellations.f_FetchAdd(1);
