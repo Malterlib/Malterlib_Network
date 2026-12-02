@@ -281,7 +281,7 @@ namespace NMib::NNetwork
 		struct CListenResult
 		{
 			NConcurrency::CActorSubscription m_Subscription;
-			NContainer::TCVector<uint16> m_ListenPorts;
+			NContainer::TCVector<uint32> m_ListenPorts; // Virtio socket ports use the full 32 bits.
 		};
 
 		struct CInternal;

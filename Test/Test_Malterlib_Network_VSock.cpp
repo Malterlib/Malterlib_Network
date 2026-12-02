@@ -85,7 +85,6 @@ namespace
 
 		return {};
 	}
-#endif
 
 	struct CPeerState
 	{
@@ -129,6 +128,7 @@ namespace
 
 		co_return _fDone();
 	}
+#endif
 }
 
 struct CVSock_Tests : public NMib::NTest::CTest
@@ -268,7 +268,9 @@ void CVSock_Tests::f_DoTests()
 
 	DMibTestSuite("Loopback") -> TCFuture<void>
 	{
-		constexpr uint32 c_Port = 30517;
+		// A fixed port, like the ports of the other socket tests, which assume that no other run of them shares the host. It is above 65535, so
+		// the listen result must keep the full 32-bit virtio port.
+		constexpr uint32 c_Port = 70517;
 
 #ifdef DPlatformFamily_Windows
 		{
@@ -379,6 +381,56 @@ void CVSock_Tests::f_DoTests()
 					)
 				)
 			;
+		}
+
+		{
+			DMibTestPath("Connect Port Overrides Address Port");
+
+			constexpr uint16 c_OverridePort = 40517;
+
+			TCActor<CAsyncSocketServerActor> OverrideServer = fg_ConstructActor<CAsyncSocketServerActor>();
+			auto OverrideServerDestroy = co_await fg_AsyncDestroy(OverrideServer);
+
+			TCPromiseFuturePair<CAsyncSocketNewServerConnection> OverrideConnection;
+
+			CAsyncSocketServerCallbacks OverrideCallbacks;
+			OverrideCallbacks.m_fNewConnection = g_ActorFunctor / [Promise = OverrideConnection.m_Promise](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+				{
+					if (!Promise.f_IsSet())
+						Promise.f_SetResult(fg_Move(_Connection));
+
+					co_return {};
+				}
+			;
+
+			auto OverrideListen = co_await OverrideServer
+				(
+					&CAsyncSocketServerActor::f_StartListenAddress
+					, fg_CreateVector(CSocket::fs_ResolveAddress("VSOCK:4294967295:{}"_f << c_OverridePort))
+					, ENetFlag_None
+					, fg_Move(OverrideCallbacks)
+					, nullptr
+				)
+			;
+			DMibAssert(OverrideListen.m_ListenPorts.f_GetLen(), ==, 1u);
+			DMibExpect(OverrideListen.m_ListenPorts[0], ==, uint32(c_OverridePort));
+
+			// Nothing listens on the port in the address, so the connect only succeeds when it dials the explicit port.
+			CAsyncSocketNewClientConnection OverrideConnected = co_await Client
+				(
+					&CAsyncSocketClientActor::f_Connect
+					, CStr("VSOCK:1:{}"_f << (c_OverridePort + 1))
+					, CStr()
+					, ENetAddressType_None
+					, c_OverridePort
+					, nullptr
+				)
+				.f_Timeout(g_Timeout, "Timed out connecting")
+			;
+			DMibExpect(OverrideConnected.m_PeerAddress, ==, fg_VSockAddress(CNetAddressVSock::mc_ContextID_Local, c_OverridePort));
+
+			CAsyncSocketNewServerConnection OverrideAccepted = co_await fg_Move(OverrideConnection.m_Future).f_Timeout(g_Timeout, "Timed out accepting");
+			DMibExpect(OverrideAccepted.m_Info.m_PeerAddress.f_GetType(), ==, ENetAddressType_VSock);
 		}
 
 		co_await ClientSocket.f_Destroy();
