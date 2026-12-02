@@ -103,7 +103,9 @@ namespace NMib::NNetwork
 	}
 
 	// Takes ownership of a connected stream socket and applies the client's defaults. The descriptor closes if adoption fails before handoff.
+	// _Socket must own a descriptor: an empty handle is a programming error, so adoption doesn't check for it.
 	// A custom socket's f_InheritHandle must take ownership of the descriptor at handoff even if inheritance fails.
+	// On Windows, the handle stays open if clearing its event selection or making it nonblocking fails, which only a broken host causes.
 	// An empty _fSocketFactory uses CSocket_TCP. The factory receives an empty hostname, so a TLS factory must supply any name needed for SNI
 	// or hostname verification.
 	auto CAsyncSocketClientActor::f_AdoptConnection(NNetwork::CInheritedSocketHandle _Socket, NNetwork::FVirtualSocketFactory _fSocketFactory)
@@ -134,6 +136,8 @@ namespace NMib::NNetwork
 
 		NStorage::TCUniquePointer<NNetwork::ICSocket> pSocket;
 		{
+			// A socket factory only constructs a socket, so an exception from it other than these is a programming error that crashes. The same holds
+			// for callbacks the socket runs during the handover, such as TLS authentication, which report failures as these exceptions.
 			auto CaptureScope = co_await NConcurrency::g_CaptureExceptions.f_Specific<NCryptography::CExceptionCryptography, NNetwork::CExceptionNet>();
 
 			NException::CDisableExceptionTraceScope DisableExceptionTrace;

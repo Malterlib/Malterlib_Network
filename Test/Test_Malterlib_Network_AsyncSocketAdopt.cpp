@@ -102,6 +102,7 @@ namespace
 				{
 					co_await ECoroutineFlag_CaptureExceptions;
 
+					// The socket isn't made inheritable, so on Windows adoption must replace the completion port binding the connect left.
 					CSocket Socket;
 					Socket.f_Connect(_Address, nullptr, g_Timeout);
 
