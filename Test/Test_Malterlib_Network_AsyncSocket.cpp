@@ -2750,6 +2750,7 @@ void CAsyncSocket_Tests::fp_TestCloseWhenCompletionStartsInReadLoop()
 		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
 		TCActorInterface<CAsyncSocketActor> m_ClientSocket;
 		CByteVector m_ClientReceived;
+		umint m_nClientReceivedAtClose = 0;
 		EAsyncSocketStatus m_ClientCloseStatus = EAsyncSocketStatus_None;
 		bool m_bServerAccepted = false;
 		bool m_bClientClosed = false;
@@ -2853,6 +2854,7 @@ void CAsyncSocket_Tests::fp_TestCloseWhenCompletionStartsInReadLoop()
 			{
 				DMibLock(pState->m_Lock);
 				pState->m_ClientCloseStatus = _Status;
+				pState->m_nClientReceivedAtClose = pState->m_ClientReceived.f_GetLen();
 				pState->m_bClientClosed = true;
 			}
 			co_return {};
@@ -2875,7 +2877,7 @@ void CAsyncSocket_Tests::fp_TestCloseWhenCompletionStartsInReadLoop()
 	CIOByteVector Message;
 	Message.f_SetLen(8 * CCompletionAfterReadSocket::mc_nReadinessReceiveBytes);
 	for (umint iByte = 0; iByte < Message.f_GetLen(); ++iByte)
-		Message.f_GetArray()[iByte] = uint8(iByte * 7);
+		Message.f_GetArray()[iByte] = uint8(iByte * 7 + iByte / 256); // Every 256 byte block differs, so reordered blocks don't compare equal
 
 	CByteVector Expected;
 	Expected.f_Insert(Message.f_GetArray(), Message.f_GetLen());
@@ -2897,6 +2899,7 @@ void CAsyncSocket_Tests::fp_TestCloseWhenCompletionStartsInReadLoop()
 		DMibLock(pState->m_Lock);
 		DMibExpect(pState->m_bClientClosed, ==, true);
 		DMibExpect(pState->m_ClientCloseStatus, ==, EAsyncSocketStatus_NormalClosure);
+		DMibExpect(pState->m_nClientReceivedAtClose, ==, Expected.f_GetLen());
 		DMibExpect(pState->m_ClientReceived.f_GetLen(), ==, Expected.f_GetLen());
 		DMibExpectTrue(pState->m_ClientReceived == Expected);
 	}
