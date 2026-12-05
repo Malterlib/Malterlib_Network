@@ -2120,22 +2120,22 @@ namespace NMib::NNetwork
 		if ((_StateAdded & NNetwork::ENetTCPState_Closed) && !Internal.f_GetCompletionIoReceive())
 			_StateAdded = _StateAdded | NNetwork::ENetTCPState_Read;
 
-		if
-		(
-			Internal.m_bReceiveStreamActive
-			&& !Internal.m_bReceiveStreamEnded
-			&& Internal.m_State != EState_Disconnected
-			&& (_StateAdded & (NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed))
-		)
-		{
-			// Poll close state can overtake stream bytes; defer until terminal delivery. After local closure, do not wait:
-			// retained consumer buffers may park the stream before its terminal arrives.
-			Internal.m_DeferredCloseStates = Internal.m_DeferredCloseStates | (_StateAdded & (NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed));
-			_StateAdded = _StateAdded & ~(NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed);
+		// Poll close state can overtake stream bytes; defer until terminal delivery. After local closure, do not wait:
+		// retained consumer buffers may park the stream before its terminal arrives.
+		auto fDeferCloseUntilStreamEnds = [&]
+			{
+				NNetwork::ENetTCPState CloseStates = NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed;
+				if (!Internal.m_bReceiveStreamActive || Internal.m_bReceiveStreamEnded || Internal.m_State == EState_Disconnected || !(_StateAdded & CloseStates))
+					return;
 
-			if (!_StateAdded)
-				return;
-		}
+				Internal.m_DeferredCloseStates = Internal.m_DeferredCloseStates | (_StateAdded & CloseStates);
+				_StateAdded = _StateAdded & ~CloseStates;
+			}
+		;
+
+		fDeferCloseUntilStreamEnds();
+		if (!_StateAdded)
+			return;
 
 		if
 		(
@@ -2292,6 +2292,9 @@ namespace NMib::NNetwork
 			Internal.m_PausedStates = Internal.m_PausedStates | (_StateAdded & CloseStates);
 			_StateAdded = _StateAdded & ~CloseStates;
 		}
+
+		// Completion I/O can start in the read loop, and its stream then delivers the bytes still unread before a close reported in this call.
+		fDeferCloseUntilStreamEnds();
 
 		auto fFlushIncomingBeforeClose = [&]
 			{

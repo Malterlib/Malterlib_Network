@@ -34,10 +34,10 @@ namespace
 {
 	CPublicKeySetting g_TestTestKeySetting = CPublicKeySettings_EC_Secp256r1{};
 
-	// Hold the actor's handshake transition until a readiness read also returns application data.
-	struct CHandshakeWithDataSocket : ICSocket
+	// Forwards every call to the wrapped socket, so a test socket overrides only what it changes.
+	struct CForwardingSocket : ICSocket
 	{
-		explicit CHandshakeWithDataSocket(TCUniquePointer<ICSocket> &&_pSocket);
+		explicit CForwardingSocket(TCUniquePointer<ICSocket> &&_pSocket);
 		bool f_IsValid() const override;
 		bool f_HandshakeDone() const override;
 		void f_Close() override;
@@ -70,102 +70,211 @@ namespace
 		NSys::ICIoLoop *f_GetOwningIoLoop() override;
 
 		TCUniquePointer<ICSocket> m_pSocket;
+	};
+
+	// Hold the actor's handshake transition until a readiness read also returns application data.
+	struct CHandshakeWithDataSocket : CForwardingSocket
+	{
+		using CForwardingSocket::CForwardingSocket;
+
+		bool f_HandshakeDone() const override;
+		CSocketOperationResult f_Receive(void *_pData, umint _nBytes) override;
+
 		bool m_bReceivedData = false;
 	};
 
-	CHandshakeWithDataSocket::CHandshakeWithDataSocket(TCUniquePointer<ICSocket> &&_pSocket)
+	// Offers completion I/O only after a readiness read has returned data, so completion I/O starts in the middle of the actor's read loop. Read
+	// reports are held until the peer's close is reported, so that read loop runs in the call that also reports the close.
+	struct CCompletionAfterReadSocket : CForwardingSocket, ICSocketCompletionIo
+	{
+		struct CReadHold
+		{
+			CMutual m_Lock;
+			ENetTCPState m_HeldStates = ENetTCPState_None;
+			bool m_bCloseReported = false;
+		};
+
+		using CForwardingSocket::CForwardingSocket;
+
+		void f_Connect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress) override;
+		void f_AsyncConnect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress) override;
+		void f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+		CSocketOperationResult f_Receive(void *_pData, umint _nBytes) override;
+		ICSocketCompletionIo *f_GetCompletionIo() override;
+
+		umint f_SubmitSendVectored(NSys::CIoSpan const *_pSpans, umint _nSpans, NSys::FIoCompletion &&_fOnComplete, FSocketSendReleased &&_fOnReleased) override;
+		bool f_StartReceiveStream(TCSharedPointer<NSys::CIoStreamBackpressure> &&_pBackpressure, NSys::FIoStreamSink &&_fSink) override;
+		bool f_ResolveReceiveSegmentShared(NSys::CIoStreamSegment &_Segment, CSharedByteVector &o_Data, NSys::CIoCompletion &o_Result) override;
+		bool f_ResolveReceiveSegment(NSys::CIoStreamSegment &_Segment, void *_pDestination, umint _nDestination, NSys::CIoCompletion &o_Result) override;
+		bool f_SupportsCompletionSend() const override;
+
+		NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> f_HoldReadUntilClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange);
+
+		static constexpr umint mc_nReadinessReceiveBytes = 1024;
+
+		TCSharedPointer<CReadHold> m_pReadHold = fg_Construct();
+		CIOByteVector m_StreamData;
+		bool m_bReceivedData = false;
+	};
+
+	CForwardingSocket::CForwardingSocket(TCUniquePointer<ICSocket> &&_pSocket)
 		: m_pSocket(fg_Move(_pSocket))
 	{
 	}
 
-	bool CHandshakeWithDataSocket::f_IsValid() const
+	bool CForwardingSocket::f_IsValid() const
 	{
 		return m_pSocket->f_IsValid();
+	}
+
+	bool CForwardingSocket::f_HandshakeDone() const
+	{
+		return m_pSocket->f_HandshakeDone();
+	}
+
+	void CForwardingSocket::f_Close()
+	{
+		m_pSocket->f_Close();
+	}
+
+	void CForwardingSocket::f_CloseAsync(NFunction::TCFunctionMovable<void ()> &&_fOnClosed)
+	{
+		m_pSocket->f_CloseAsync(fg_Move(_fOnClosed));
+	}
+
+	void CForwardingSocket::f_Shutdown()
+	{
+		m_pSocket->f_Shutdown();
+	}
+
+	void CForwardingSocket::f_SetAbortOnClose()
+	{
+		m_pSocket->f_SetAbortOnClose();
+	}
+
+	void CForwardingSocket::f_Connect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress)
+	{
+		m_pSocket->f_Connect(_Address, fg_Move(_fOnStateChange), _BindAddress);
+	}
+
+	void CForwardingSocket::f_AsyncConnect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress)
+	{
+		m_pSocket->f_AsyncConnect(_Address, fg_Move(_fOnStateChange), _BindAddress);
+	}
+
+	void CForwardingSocket::f_Listen(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, ENetFlag _Flags)
+	{
+		m_pSocket->f_Listen(_Address, fg_Move(_fOnStateChange), _Flags);
+	}
+
+	void CForwardingSocket::f_ListenDatagram(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, ENetFlag _Flags)
+	{
+		m_pSocket->f_ListenDatagram(_Address, fg_Move(_fOnStateChange), _Flags);
+	}
+
+	TCUniquePointer<ICSocket> CForwardingSocket::f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		return m_pSocket->f_Accept(fg_Move(_fOnStateChange));
+	}
+
+	void CForwardingSocket::f_InheritHandle(void *_pHandle, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		m_pSocket->f_InheritHandle(_pHandle, fg_Move(_fOnStateChange));
+	}
+
+	void *CForwardingSocket::f_GiveUpForInherit()
+	{
+		return m_pSocket->f_GiveUpForInherit();
+	}
+
+	void *CForwardingSocket::f_GetOSSocket()
+	{
+		return m_pSocket->f_GetOSSocket();
+	}
+
+	void CForwardingSocket::f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		m_pSocket->f_SetOnStateChange(fg_Move(_fOnStateChange));
+	}
+
+	ENetTCPState CForwardingSocket::f_GetState()
+	{
+		return m_pSocket->f_GetState();
+	}
+
+	CStr CForwardingSocket::f_GetCloseReason()
+	{
+		return m_pSocket->f_GetCloseReason();
+	}
+
+	CSocketOperationResult CForwardingSocket::f_Receive(void *_pData, umint _nBytes)
+	{
+		return m_pSocket->f_Receive(_pData, _nBytes);
+	}
+
+	CSocketOperationResult CForwardingSocket::f_Send(void const *_pData, umint _nBytes)
+	{
+		return m_pSocket->f_Send(_pData, _nBytes);
+	}
+
+	CSocketOperationResult CForwardingSocket::f_SendVectored(NSys::CIoSpan const *_pSpans, umint _nSpans)
+	{
+		return m_pSocket->f_SendVectored(_pSpans, _nSpans);
+	}
+
+	umint CForwardingSocket::f_SendDatagram(CNetAddress const &_Address, void const *_pData, umint _nBytes)
+	{
+		return m_pSocket->f_SendDatagram(_Address, _pData, _nBytes);
+	}
+
+	umint CForwardingSocket::f_ReceiveDatagram(CNetAddress &_Address, void *_pData, umint _nBytes)
+	{
+		return m_pSocket->f_ReceiveDatagram(_Address, _pData, _nBytes);
+	}
+
+	CNetAddress CForwardingSocket::f_GetPeerAddress() const
+	{
+		return m_pSocket->f_GetPeerAddress();
+	}
+
+	uint32 CForwardingSocket::f_GetListenPort() const
+	{
+		return m_pSocket->f_GetListenPort();
+	}
+
+	TCUniquePointer<ICSocketConnectionInfo> CForwardingSocket::f_GetConnectionInfo() const
+	{
+		return m_pSocket->f_GetConnectionInfo();
+	}
+
+	void CForwardingSocket::f_SetTransferSizeHint(umint _nBytes)
+	{
+		m_pSocket->f_SetTransferSizeHint(_nBytes);
+	}
+
+	void CForwardingSocket::f_SetSendWindow(umint _nBytes, bool _bConfigured)
+	{
+		m_pSocket->f_SetSendWindow(_nBytes, _bConfigured);
+	}
+
+	void CForwardingSocket::f_AdoptSocket(CSocket &&_Socket, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		m_pSocket->f_AdoptSocket(fg_Move(_Socket), fg_Move(_fOnStateChange));
+	}
+
+	ICSocketCompletionIo *CForwardingSocket::f_GetCompletionIo()
+	{
+		return m_pSocket->f_GetCompletionIo();
+	}
+
+	NSys::ICIoLoop *CForwardingSocket::f_GetOwningIoLoop()
+	{
+		return m_pSocket->f_GetOwningIoLoop();
 	}
 
 	bool CHandshakeWithDataSocket::f_HandshakeDone() const
 	{
 		return m_bReceivedData && m_pSocket->f_HandshakeDone();
-	}
-
-	void CHandshakeWithDataSocket::f_Close()
-	{
-		m_pSocket->f_Close();
-	}
-
-	void CHandshakeWithDataSocket::f_CloseAsync(NFunction::TCFunctionMovable<void ()> &&_fOnClosed)
-	{
-		m_pSocket->f_CloseAsync(fg_Move(_fOnClosed));
-	}
-
-	void CHandshakeWithDataSocket::f_Shutdown()
-	{
-		m_pSocket->f_Shutdown();
-	}
-
-	void CHandshakeWithDataSocket::f_SetAbortOnClose()
-	{
-		m_pSocket->f_SetAbortOnClose();
-	}
-
-	void CHandshakeWithDataSocket::f_Connect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress)
-	{
-		m_pSocket->f_Connect(_Address, fg_Move(_fOnStateChange), _BindAddress);
-	}
-
-	void CHandshakeWithDataSocket::f_AsyncConnect
-		(
-			CNetAddress const &_Address
-			, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange
-			, CNetAddress const &_BindAddress
-		)
-	{
-		m_pSocket->f_AsyncConnect(_Address, fg_Move(_fOnStateChange), _BindAddress);
-	}
-
-	void CHandshakeWithDataSocket::f_Listen(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, ENetFlag _Flags)
-	{
-		m_pSocket->f_Listen(_Address, fg_Move(_fOnStateChange), _Flags);
-	}
-
-	void CHandshakeWithDataSocket::f_ListenDatagram(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, ENetFlag _Flags)
-	{
-		m_pSocket->f_ListenDatagram(_Address, fg_Move(_fOnStateChange), _Flags);
-	}
-
-	TCUniquePointer<ICSocket> CHandshakeWithDataSocket::f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
-	{
-		return m_pSocket->f_Accept(fg_Move(_fOnStateChange));
-	}
-
-	void CHandshakeWithDataSocket::f_InheritHandle(void *_pHandle, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
-	{
-		m_pSocket->f_InheritHandle(_pHandle, fg_Move(_fOnStateChange));
-	}
-
-	void *CHandshakeWithDataSocket::f_GiveUpForInherit()
-	{
-		return m_pSocket->f_GiveUpForInherit();
-	}
-
-	void *CHandshakeWithDataSocket::f_GetOSSocket()
-	{
-		return m_pSocket->f_GetOSSocket();
-	}
-
-	void CHandshakeWithDataSocket::f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
-	{
-		m_pSocket->f_SetOnStateChange(fg_Move(_fOnStateChange));
-	}
-
-	ENetTCPState CHandshakeWithDataSocket::f_GetState()
-	{
-		return m_pSocket->f_GetState();
-	}
-
-	CStr CHandshakeWithDataSocket::f_GetCloseReason()
-	{
-		return m_pSocket->f_GetCloseReason();
 	}
 
 	CSocketOperationResult CHandshakeWithDataSocket::f_Receive(void *_pData, umint _nBytes)
@@ -176,64 +285,126 @@ namespace
 		return Result;
 	}
 
-	CSocketOperationResult CHandshakeWithDataSocket::f_Send(void const *_pData, umint _nBytes)
+	void CCompletionAfterReadSocket::f_Connect(CNetAddress const &_Address, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange, CNetAddress const &_BindAddress)
 	{
-		return m_pSocket->f_Send(_pData, _nBytes);
+		m_pSocket->f_Connect(_Address, f_HoldReadUntilClose(fg_Move(_fOnStateChange)), _BindAddress);
 	}
 
-	CSocketOperationResult CHandshakeWithDataSocket::f_SendVectored(NSys::CIoSpan const *_pSpans, umint _nSpans)
+	void CCompletionAfterReadSocket::f_AsyncConnect
+		(
+			CNetAddress const &_Address
+			, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange
+			, CNetAddress const &_BindAddress
+		)
 	{
-		return m_pSocket->f_SendVectored(_pSpans, _nSpans);
+		m_pSocket->f_AsyncConnect(_Address, f_HoldReadUntilClose(fg_Move(_fOnStateChange)), _BindAddress);
 	}
 
-	umint CHandshakeWithDataSocket::f_SendDatagram(CNetAddress const &_Address, void const *_pData, umint _nBytes)
+	void CCompletionAfterReadSocket::f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
 	{
-		return m_pSocket->f_SendDatagram(_Address, _pData, _nBytes);
+		m_pSocket->f_SetOnStateChange(f_HoldReadUntilClose(fg_Move(_fOnStateChange)));
 	}
 
-	umint CHandshakeWithDataSocket::f_ReceiveDatagram(CNetAddress &_Address, void *_pData, umint _nBytes)
+	// Short reads leave data in the socket for the receive stream to deliver after the read that starts completion I/O.
+	CSocketOperationResult CCompletionAfterReadSocket::f_Receive(void *_pData, umint _nBytes)
 	{
-		return m_pSocket->f_ReceiveDatagram(_Address, _pData, _nBytes);
+		auto Result = m_pSocket->f_Receive(_pData, fg_Min(_nBytes, mc_nReadinessReceiveBytes));
+		m_bReceivedData |= Result.m_nBytes != 0;
+
+		return Result;
 	}
 
-	CNetAddress CHandshakeWithDataSocket::f_GetPeerAddress() const
+	ICSocketCompletionIo *CCompletionAfterReadSocket::f_GetCompletionIo()
 	{
-		return m_pSocket->f_GetPeerAddress();
+		if (!m_bReceivedData)
+			return nullptr;
+
+		return this;
 	}
 
-	uint32 CHandshakeWithDataSocket::f_GetListenPort() const
+	umint CCompletionAfterReadSocket::f_SubmitSendVectored(NSys::CIoSpan const *_pSpans, umint _nSpans, NSys::FIoCompletion &&_fOnComplete, FSocketSendReleased &&_fOnReleased)
 	{
-		return m_pSocket->f_GetListenPort();
+		// Sends stay on readiness, since f_SupportsCompletionSend is false
+		DMibNeverGetHere;
+		return 0;
 	}
 
-	TCUniquePointer<ICSocketConnectionInfo> CHandshakeWithDataSocket::f_GetConnectionInfo() const
+	// The peer has closed when the stream starts, so the data left in the socket is all the stream delivers before its terminal segment.
+	bool CCompletionAfterReadSocket::f_StartReceiveStream(TCSharedPointer<NSys::CIoStreamBackpressure> &&_pBackpressure, NSys::FIoStreamSink &&_fSink)
 	{
-		return m_pSocket->f_GetConnectionInfo();
+		uint8 Buffer[4096];
+		while (true)
+		{
+			auto Result = m_pSocket->f_Receive(Buffer, sizeof(Buffer));
+			if (!Result.m_nBytes)
+				break;
+
+			m_StreamData.f_Insert(Buffer, Result.m_nBytes);
+		}
+
+		if (!m_StreamData.f_IsEmpty())
+		{
+			NSys::CIoStreamSegment Segment;
+			Segment.m_pData = m_StreamData.f_GetArray();
+			Segment.m_nBytes = m_StreamData.f_GetLen();
+			_fSink(fg_Move(Segment));
+		}
+
+		_fSink(NSys::CIoStreamSegment());
+
+		return true;
 	}
 
-	void CHandshakeWithDataSocket::f_SetTransferSizeHint(umint _nBytes)
+	bool CCompletionAfterReadSocket::f_ResolveReceiveSegmentShared(NSys::CIoStreamSegment &_Segment, CSharedByteVector &o_Data, NSys::CIoCompletion &o_Result)
 	{
-		m_pSocket->f_SetTransferSizeHint(_nBytes);
+		if (_Segment.m_Status != NSys::EIoCompletionStatus::mc_Done || !_Segment.m_nBytes)
+			return false;
+
+		o_Result.m_Status = NSys::EIoCompletionStatus::mc_Done;
+		o_Result.m_nBytes = _Segment.m_nBytes;
+		o_Data = CSharedByteVector(fg_Move(m_StreamData));
+
+		return true;
 	}
 
-	void CHandshakeWithDataSocket::f_SetSendWindow(umint _nBytes, bool _bConfigured)
+	bool CCompletionAfterReadSocket::f_ResolveReceiveSegment(NSys::CIoStreamSegment &_Segment, void *_pDestination, umint _nDestination, NSys::CIoCompletion &o_Result)
 	{
-		m_pSocket->f_SetSendWindow(_nBytes, _bConfigured);
+		o_Result.m_Status = _Segment.m_Status;
+		o_Result.m_Error = _Segment.m_Error;
+		o_Result.m_nBytes = 0;
+
+		return true;
 	}
 
-	void CHandshakeWithDataSocket::f_AdoptSocket(CSocket &&_Socket, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	bool CCompletionAfterReadSocket::f_SupportsCompletionSend() const
 	{
-		m_pSocket->f_AdoptSocket(fg_Move(_Socket), fg_Move(_fOnStateChange));
+		return false;
 	}
 
-	ICSocketCompletionIo *CHandshakeWithDataSocket::f_GetCompletionIo()
+	auto CCompletionAfterReadSocket::f_HoldReadUntilClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+		-> NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)>
 	{
-		return m_pSocket->f_GetCompletionIo();
-	}
+		return [pReadHold = m_pReadHold, fOnStateChange = fg_Move(_fOnStateChange)](ENetTCPState _StateAdded) mutable
+			{
+				ENetTCPState State = _StateAdded;
+				{
+					DMibLock(pReadHold->m_Lock);
+					if (!pReadHold->m_bCloseReported && !(State & (ENetTCPState_Closed | ENetTCPState_RemoteClosed)))
+					{
+						pReadHold->m_HeldStates = pReadHold->m_HeldStates | (State & ENetTCPState_Read);
+						State = State & ~ENetTCPState_Read;
+					}
+					else
+					{
+						pReadHold->m_bCloseReported = true;
+						State = State | fg_Exchange(pReadHold->m_HeldStates, ENetTCPState_None);
+					}
+				}
 
-	NSys::ICIoLoop *CHandshakeWithDataSocket::f_GetOwningIoLoop()
-	{
-		return m_pSocket->f_GetOwningIoLoop();
+				if (State && fOnStateChange)
+					fOnStateChange(State);
+			}
+		;
 	}
 }
 char const *g_pCloseMessage = "Socket closed: Connection gracefully disconnected";
@@ -341,6 +512,7 @@ private:
 	;
 
 	void fp_TestRetainedDeliveries();
+	void fp_TestCloseWhenCompletionStartsInReadLoop();
 	void fp_TestCorruptRecordEndsStream();
 	void fp_TestUpgradeToSSL(bool _bHandshakeWithData = false);
 };
@@ -442,6 +614,7 @@ void CAsyncSocket_Tests::f_DoTests()
 		fp_TestUpgradeToSSL(true);
 		fp_TestCorruptRecordEndsStream();
 		fp_TestRetainedDeliveries();
+		fp_TestCloseWhenCompletionStartsInReadLoop();
 		{
 			DMibTestPath("SSL Client Certificate");
 			fp_Test
@@ -2067,6 +2240,170 @@ void CAsyncSocket_Tests::fp_TestRetainedDeliveries()
 	{
 		DMibLock(pState->m_Lock);
 		DMibExpect(pState->m_nReceived, ==, mc_RetainedDeliveriesMessageBytes);
+	}
+}
+
+void CAsyncSocket_Tests::fp_TestCloseWhenCompletionStartsInReadLoop()
+{
+	DMibTestPath("Close When Completion Starts In Read Loop");
+
+	CActorRunLoopTestHelper RunLoopHelper;
+
+	struct CState
+	{
+		CMutual m_Lock;
+		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
+		TCActorInterface<CAsyncSocketActor> m_ClientSocket;
+		CByteVector m_ClientReceived;
+		EAsyncSocketStatus m_ClientCloseStatus = EAsyncSocketStatus_None;
+		bool m_bServerAccepted = false;
+		bool m_bClientClosed = false;
+	};
+
+	TCSharedPointerSupportWeak<CState> pState = fg_Construct();
+	TCWeakPointer<CState> pStateWeak = pState;
+
+	TCActor<CAsyncSocketServerActor> ServerActor = fg_ConstructActor<CAsyncSocketServerActor>();
+	TCActor<CAsyncSocketClientActor> ClientActor = fg_ConstructActor<CAsyncSocketClientActor>();
+	auto fWaitForCondition = [&](auto const &_fCondition)
+		{
+			NTime::CStopwatch Stopwatch;
+			Stopwatch.f_Start();
+			while (true)
+			{
+				if (_fCondition())
+					return false;
+
+				RunLoopHelper.m_pRunLoop->f_WaitOnceTimeout(0.05);
+				if (Stopwatch.f_GetTime() > g_Timeout)
+					return true;
+			}
+		}
+	;
+	auto Cleanup = g_OnScopeExit / [&]
+		{
+			pState->m_ClientSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			pState->m_ServerSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ClientActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ServerActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
+
+	CAsyncSocketServerCallbacks ServerCallbacks;
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+		{
+			auto Socket = co_await _Connection.f_Accept(CAsyncSocketCallbacks());
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
+			}
+			co_return {};
+		}
+	;
+
+	CNetAddressTCPv4 ListenAddress;
+	ListenAddress.f_SetLocalhost();
+	ListenAddress.m_Port = 0;
+	auto ListenResult = ServerActor
+		(
+			&CAsyncSocketServerActor::f_StartListenAddress
+			, fg_CreateVector<CNetAddress>(ListenAddress)
+			, ENetFlag_None
+			, fg_Move(ServerCallbacks)
+			, CSocket_TCP::fs_GetFactory()
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	auto CleanupListen = g_OnScopeExit / [&]
+		{
+			ListenResult.m_Subscription.f_Clear();
+		}
+	;
+	DMibExpect(ListenResult.m_ListenPorts.f_GetLen(), ==, 1)(NTest::ETest_FailAndStop);
+
+	FVirtualSocketFactory fClientFactory = [fFactory = CSocket_TCP::fs_GetFactory()](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+		{
+			return fg_Construct<CCompletionAfterReadSocket>(fFactory(_Hostname));
+		}
+	;
+
+	CAsyncSocketNewClientConnection NewClientConnection = ClientActor
+		(
+			&CAsyncSocketClientActor::f_Connect
+			, CStr("localhost")
+			, CStr()
+			, ENetAddressType_TCPv4
+			, ListenResult.m_ListenPorts[0]
+			, fClientFactory
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+
+	CAsyncSocketCallbacks ClientCallbacks;
+	ClientCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak](CSharedByteVector _Data) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ClientReceived.f_Insert(_Data.f_GetArray(), _Data.f_GetLen());
+			}
+			co_return {};
+		}
+	;
+	ClientCallbacks.m_fOnClose = g_ActorFunctor / [pStateWeak](EAsyncSocketStatus _Status, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ClientCloseStatus = _Status;
+				pState->m_bClientClosed = true;
+			}
+			co_return {};
+		}
+	;
+	pState->m_ClientSocket = NewClientConnection.f_Accept(fg_Move(ClientCallbacks)).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	bool bAcceptTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bServerAccepted;
+			}
+		)
+	;
+	DMibExpectFalse(bAcceptTimedOut)(NTest::ETest_FailAndStop);
+
+	// Larger than the client's readiness reads, so the receive stream has to deliver the rest.
+	CIOByteVector Message;
+	Message.f_SetLen(8 * CCompletionAfterReadSocket::mc_nReadinessReceiveBytes);
+	for (umint iByte = 0; iByte < Message.f_GetLen(); ++iByte)
+		Message.f_GetArray()[iByte] = uint8(iByte * 7);
+
+	CByteVector Expected;
+	Expected.f_Insert(Message.f_GetArray(), Message.f_GetLen());
+
+	pState->m_ServerSocket(&CAsyncSocketActor::f_SendData, CSharedByteVector(fg_Move(Message)), 0).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+	pState->m_ServerSocket(&CAsyncSocketActor::f_Close, EAsyncSocketStatus_NormalClosure, CStr("Done")).f_DiscardResult();
+
+	bool bCloseTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bClientClosed && pState->m_ClientReceived.f_GetLen() >= Expected.f_GetLen();
+			}
+		)
+	;
+	DMibExpectFalse(bCloseTimedOut);
+	{
+		DMibLock(pState->m_Lock);
+		DMibExpect(pState->m_bClientClosed, ==, true);
+		DMibExpect(pState->m_ClientCloseStatus, ==, EAsyncSocketStatus_NormalClosure);
+		DMibExpect(pState->m_ClientReceived.f_GetLen(), ==, Expected.f_GetLen());
+		DMibExpectTrue(pState->m_ClientReceived == Expected);
 	}
 }
 
