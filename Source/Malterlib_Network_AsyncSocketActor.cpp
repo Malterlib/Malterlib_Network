@@ -1023,7 +1023,24 @@ namespace NMib::NNetwork
 		if (Internal.m_State == EState_Connected)
 			Internal.f_WriteQueuedMessages();
 		else
-			fp_CheckHandshake(Internal);
+		{
+			// Write readiness can advance a TLS handshake, whose authentication callback reports a failure by throwing. The failure ends the
+			// connection as a failed read does, so a pending connection gets its error.
+			try
+			{
+				fp_CheckHandshake(Internal);
+			}
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+		}
 
 #if DMibConfig_Tests_Enable
 		if (Internal.m_bDebugNoProcessing)
@@ -1121,7 +1138,23 @@ namespace NMib::NNetwork
 
 		if (!bDidSend && Internal.m_pSocket && Internal.m_pSocket->f_IsValid())
 		{
-			NNetwork::CSocketOperationResult SendResult = Internal.m_pSocket->f_Send(nullptr, 0);
+			// This send can also advance a pending TLS handshake, so its failure ends the connection as the handshake step above does.
+			NNetwork::CSocketOperationResult SendResult;
+			try
+			{
+				SendResult = Internal.m_pSocket->f_Send(nullptr, 0);
+			}
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+
 			if (SendResult.m_bSentNetwork)
 				Internal.f_OnSentData();
 			if (SendResult.m_bReceivedNetwork)
