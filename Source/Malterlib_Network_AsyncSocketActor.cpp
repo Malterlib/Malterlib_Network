@@ -1018,7 +1018,23 @@ namespace NMib::NNetwork
 		if (Internal.m_State == EState_Connected)
 			Internal.f_WriteQueuedMessages();
 		else
-			fp_CheckHandshake(Internal);
+		{
+			// Write readiness can advance TLS authentication. If the handshake throws, disconnect so the pending connection or upgrade gets the error.
+			try
+			{
+				fp_CheckHandshake(Internal);
+			}
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+		}
 
 #if DMibConfig_Tests_Enable
 		if (Internal.m_bDebugNoProcessing)
@@ -1115,7 +1131,23 @@ namespace NMib::NNetwork
 
 		if (!bDidSend && Internal.m_pSocket && Internal.m_pSocket->f_IsValid())
 		{
-			NNetwork::CSocketOperationResult SendResult = Internal.m_pSocket->f_Send(nullptr, 0);
+			// Even a zero-length send can advance the TLS handshake and throw.
+			NNetwork::CSocketOperationResult SendResult;
+			try
+			{
+				SendResult = Internal.m_pSocket->f_Send(nullptr, 0);
+			}
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+
 			if (SendResult.m_bSentNetwork)
 				Internal.f_OnSentData();
 			if (SendResult.m_bReceivedNetwork)
