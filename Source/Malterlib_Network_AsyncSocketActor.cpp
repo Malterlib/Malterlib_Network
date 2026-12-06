@@ -985,7 +985,24 @@ namespace NMib::NNetwork
 		if (Internal.m_State == EState_Connected)
 			Internal.f_WriteQueuedMessages();
 		else
-			fp_CheckHandshake(Internal);
+		{
+			// Write readiness can advance a TLS handshake, whose authentication callback reports a failure by throwing. The failure ends the
+			// connection as a failed read does, so a pending connection gets its error.
+			try
+			{
+				fp_CheckHandshake(Internal);
+			}
+			catch (NCryptography::CExceptionCryptography const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+			catch (NNetwork::CExceptionNet const &_Exception)
+			{
+				fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", _Exception.f_GetErrorStr()), true, EAsyncSocketCloseOrigin_Remote);
+				return;
+			}
+		}
 
 #if DMibConfig_Tests_Enable
 		if (Internal.m_bDebugNoProcessing)
