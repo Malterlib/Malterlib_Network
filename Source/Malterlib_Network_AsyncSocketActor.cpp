@@ -2294,7 +2294,9 @@ namespace NMib::NNetwork
 				return;
 		}
 
-		// On readiness sockets, the peer's close can be reported before a read event for its final bytes.
+		// On readiness sockets, the peer's close can be reported before a read event for its final bytes. Before the handshake is done, that
+		// read can finish it, so a reset that races the first readiness report gives a connection that closes abnormally instead of a failed
+		// connection, as a reset just after that report does. Consumers handle both.
 		if ((_StateAdded & NNetwork::ENetTCPState_Closed) && !Internal.f_GetCompletionIoReceive())
 			_StateAdded = _StateAdded | NNetwork::ENetTCPState_Read;
 

@@ -7,6 +7,7 @@
 #include <Mib/Network/Sockets/TCP>
 #include <Mib/Concurrency/Actor/Timer>
 #include <Mib/Concurrency/AsyncDestroy>
+#include <Mib/Cryptography/RandomID>
 #include <Mib/File/File>
 #include <Mib/Time/Stopwatch>
 
@@ -427,12 +428,15 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 		ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pConnections](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
 			{
 				pConnections->f_Insert(fg_Move(_Connection));
+				fg_ReportChange();
 				co_return {};
 			}
 		;
 
-		// On a Unix domain socket, the peer's close can be reported while its final bytes are still unread.
-		CNetAddress Address = CSocket::fs_ResolveAddress("UNIX:" + fg_GetSafeUnixSocketPath("{}/AsyncSocketAdopt.socket"_f << NFile::CFile::fs_GetProgramDirectory()));
+		// On a Unix domain socket, the peer's close can be reported while its final bytes are still unread. Each run listens on a path of its own,
+		// since a later run listening on the same path would take the connections of an earlier one.
+		CStr SocketPath = fg_GetSafeUnixSocketPath("{}/AsyncSocketAdopt_{}.socket"_f << NFile::CFile::fs_GetProgramDirectory() << NCryptography::fg_RandomID().f_Left(8));
+		CNetAddress Address = CSocket::fs_ResolveAddress("UNIX:" + SocketPath);
 
 		auto Listen = co_await Server(&CAsyncSocketServerActor::f_StartListenAddress, fg_CreateVector(Address), ENetFlag_None, fg_Move(ServerCallbacks), nullptr);
 
