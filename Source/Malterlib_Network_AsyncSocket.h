@@ -95,6 +95,7 @@ namespace NMib::NNetwork
 
 #if DMibConfig_Tests_Enable
 		NConcurrency::TCFuture<void> f_DebugStopProcessing(fp64 _Timeout);
+		NConcurrency::TCFuture<void> f_DebugWaitForReceivePaused();
 #endif
 
 		static constexpr NConcurrency::EPriority mc_Priority = NConcurrency::EPriority_NormalHighCPU;
@@ -163,6 +164,9 @@ namespace NMib::NNetwork
 
 		NConcurrency::TCUnsafeFuture<NConcurrency::TCActorInterface<CAsyncSocketActor>> f_Accept(CAsyncSocketCallbacks _Callbacks);
 		void f_Reject(NStr::CStr const &_Error) const;
+#if DMibConfig_Tests_Enable
+		NConcurrency::TCFuture<void> f_DebugWaitForReceivePaused() const;
+#endif
 
 	protected:
 		struct CRepliedHelper

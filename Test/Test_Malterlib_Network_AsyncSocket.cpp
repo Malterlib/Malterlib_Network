@@ -3495,6 +3495,7 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 		TCVector<TCPromise<void>> m_HeldReceives;
 		CStr m_ServerCloseReason;
 		EAsyncSocketStatus m_ServerCloseStatus = EAsyncSocketStatus_None;
+		bool m_bServerAccepted = false;
 		bool m_bServerReceived = false;
 		bool m_bServerClosed = false;
 	};
@@ -3518,18 +3519,21 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 			}
 		}
 	;
-	auto fRunFor = [&](fp64 _Seconds)
+	// The round trip returns after the server socket has handled what it was notified of before, and the callbacks it dispatched have run.
+	auto fServerRoundTrip = [&]
 		{
-			NTime::CStopwatch Stopwatch;
-			Stopwatch.f_Start();
-			fWaitForCondition
-				(
-					[&]
-					{
-						return Stopwatch.f_GetTime() > _Seconds;
-					}
-				)
-			;
+			TCActor<CAsyncSocketActor> ServerSocket;
+			{
+				DMibLock(pState->m_Lock);
+				ServerSocket = pState->m_ServerSocket.f_GetActor();
+			}
+
+			(
+				g_Dispatch(ServerSocket) / []
+				{
+				}
+			)
+			.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
 		}
 	;
 	auto CleanupServer = g_OnScopeExit / [&]
@@ -3585,6 +3589,7 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 			{
 				DMibLock(pState->m_Lock);
 				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
 			}
 			co_return {};
 		}
@@ -3642,12 +3647,13 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 		}
 		DMibExpect(nSent, ==, umint(sizeof(Hello)));
 	}
+	// The receive handler can run before the result of the accept reaches the connection handler that records the server socket.
 	bool bTimedOut = fWaitForCondition
 		(
 			[&]
 			{
 				DMibLock(pState->m_Lock);
-				return pState->m_bServerReceived;
+				return pState->m_bServerAccepted && pState->m_bServerReceived;
 			}
 		)
 	;
@@ -3662,11 +3668,23 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 
 	if (_bHeldUntilPeerReset)
 	{
-		// Let the server queue the corrupt record behind the held handler before the reset arrives.
-		fRunFor(0.2);
+		// The client sent the record before the reset, so the server finds it behind the held handler.
+		fServerRoundTrip();
+		{
+			DMibTestPath("Corrupt record waits for the held handler");
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_HeldReceives.f_GetLen(), ==, 1);
+			DMibExpectFalse(pState->m_bServerClosed);
+		}
+
 		pClient->f_SetAbortOnClose();
 		pClient->f_Close();
-		fRunFor(0.2);
+		fServerRoundTrip();
+		{
+			DMibTestPath("Connection stays open until the handler is released");
+			DMibLock(pState->m_Lock);
+			DMibExpectFalse(pState->m_bServerClosed);
+		}
 
 		TCVector<TCPromise<void>> HeldReceives;
 		{
@@ -3692,6 +3710,15 @@ void CAsyncSocket_Tests::fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerRese
 		DMibExpectFalse(bTimedOut);
 		DMibLock(pState->m_Lock);
 		DMibExpect(pState->m_ServerCloseStatus, ==, EAsyncSocketStatus_AbnormalClosure);
+
+		if (_bHeldUntilPeerReset)
+		{
+			// A replayed record fails to open, or fails to send the alert that opening it causes. A reset that ended the connection without
+			// replaying the record reports the failed receive instead.
+			CStr const &Reason = pState->m_ServerCloseReason;
+			bool bReplayed = Reason.f_Find("WRONG_VERSION_NUMBER") >= 0 || Reason.f_Find("send") >= 0;
+			DMibExpect(bReplayed ? CStr() : Reason, ==, "");
+		}
 	}
 
 	if (!_bHeldUntilPeerReset)

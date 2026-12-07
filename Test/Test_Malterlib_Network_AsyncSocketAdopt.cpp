@@ -63,6 +63,7 @@ namespace
 		CStr m_Received;
 		CStr m_ReceivedAtClose;
 		uint64 m_nReceived = 0;
+		uint64 m_nReceivedAtClose = 0;
 		bool m_bHoldReceives = false;
 		bool m_bClosed = false;
 	};
@@ -83,6 +84,7 @@ namespace
 
 				TCPromiseFuturePair<void> Held;
 				_pState->m_HeldReceives.f_Insert(fg_Move(Held.m_Promise));
+				fg_ReportChange();
 				co_await fg_Move(Held.m_Future);
 
 				co_return {};
@@ -92,6 +94,7 @@ namespace
 			{
 				_pState->m_ReceivedAtClose = _pState->m_Received;
 				_pState->m_bClosed = true;
+				_pState->m_nReceivedAtClose = _pState->m_nReceived;
 				fg_ReportChange();
 				co_return {};
 			}
@@ -205,19 +208,47 @@ namespace
 
 	TCFuture<bool> fg_ReleaseHeldReceivesUntil(TCSharedPointer<CPeerState> _pState, NFunction::TCFunction<bool ()> _fDone)
 	{
-		for (fp64 Waited = 0.0; Waited < g_Timeout; Waited += 0.01)
-		{
-			auto HeldReceives = fg_Move(_pState->m_HeldReceives);
-			for (auto &Promise : HeldReceives)
-				Promise.f_SetResult();
+		co_return co_await fg_WaitUntil
+			(
+				[_pState, _fDone]
+				{
+					auto HeldReceives = fg_Move(_pState->m_HeldReceives);
+					for (auto &Promise : HeldReceives)
+						Promise.f_SetResult();
 
-			if (_fDone())
-				co_return true;
+					return _fDone();
+				}
+			)
+		;
+	}
 
-			co_await fg_Timeout(0.01);
-		}
+	// The round trip returns after the work the actor queued before it, such as receive callbacks it dispatched and sends it completed.
+	TCFuture<void> fg_RoundTrip(TCActor<CAsyncSocketActor> _Actor)
+	{
+		co_await
+			(
+				g_Dispatch(_Actor) / []
+				{
+				}
+			)
+			.f_Timeout(g_Timeout, "Timed out on a round trip through a socket")
+		;
 
-		co_return _fDone();
+		co_return {};
+	}
+
+	// Counts the completed sends on the test actor, and reports each one.
+	void fg_SendCounted(TCActorInterface<CAsyncSocketActor> const &_Socket, CSharedByteVector const &_Data, TCSharedPointer<umint> const &_pSent)
+	{
+		_Socket(&CAsyncSocketActor::f_SendData, fg_TempCopy(_Data), uint32(0)) > [_pSent](TCAsyncResult<void> &&_Result)
+			{
+				if (!_Result)
+					return;
+
+				++*_pSent;
+				fg_ReportChange();
+			}
+		;
 	}
 
 	CSharedByteVector fg_ZeroBytes(umint _nBytes)
@@ -239,8 +270,9 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 	DMibTestSuite("Adopt Connection") -> TCFuture<void>
 	{
 		constexpr umint c_nMaxUnhandledReceiveBytes = 256 * 1024;
-		constexpr umint c_nChunkBytes = 1024 * 1024;
-		constexpr umint c_nChunks = 32;
+		constexpr umint c_nMaxDeliveryBytes = 1024 * 1024;
+		constexpr umint c_nChunkBytes = 64 * 1024;
+		constexpr umint c_nChunks = 512;
 
 		TCActor<CAsyncSocketServerActor> Server = fg_ConstructActor<CAsyncSocketServerActor>();
 		auto ServerDestroy = co_await fg_AsyncDestroy(Server);
@@ -317,14 +349,10 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 			pAdoptedState->m_bHoldReceives = true;
 			pAdoptedState->m_nReceived = 0;
 
-			CIOByteVector Chunk;
-			Chunk.f_SetLen(c_nChunkBytes);
-			NMemory::fg_MemClear(Chunk.f_GetArray(), Chunk.f_GetLen());
-			CSharedByteVector SharedChunk(fg_Move(Chunk));
-
-			TCFutureVector<void> Sends;
+			CSharedByteVector Chunk = fg_ZeroBytes(c_nChunkBytes);
+			TCSharedPointer<umint> pSent = fg_Construct(0);
 			for (umint iChunk = 0; iChunk < c_nChunks; ++iChunk)
-				ServerSocket(&CAsyncSocketActor::f_SendData, fg_TempCopy(SharedChunk), uint32(0)) > Sends;
+				fg_SendCounted(ServerSocket, Chunk, pSent);
 
 			DMibExpectTrue
 				(
@@ -338,9 +366,12 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 				)
 			;
 
+			// Once reads pause, the deliveries the reader made before the pause have reached the test after a round trip through the reader.
+			co_await AdoptedSocket(&CAsyncSocketActor::f_DebugWaitForReceivePaused).f_Timeout(g_Timeout, "Timed out waiting for reads to pause");
+			co_await fg_RoundTrip(AdoptedSocket.f_GetActor());
+
 			// The actor counts whole deliveries, so the delivery that reaches the receive limit can also exceed it.
-			co_await fg_Timeout(0.5);
-			DMibExpect(pAdoptedState->m_nReceived, <, uint64(2 * c_nMaxUnhandledReceiveBytes + c_nChunkBytes));
+			DMibExpect(pAdoptedState->m_nReceived, <, uint64(2 * c_nMaxUnhandledReceiveBytes + c_nMaxDeliveryBytes));
 
 			pAdoptedState->m_bHoldReceives = false;
 			auto HeldReceives = fg_Move(pAdoptedState->m_HeldReceives);
@@ -351,16 +382,15 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 				(
 					co_await fg_WaitUntil
 					(
-						[pAdoptedState]
+						[pAdoptedState, pSent]
 						{
-							return pAdoptedState->m_nReceived == uint64(c_nChunks * c_nChunkBytes);
+							return pAdoptedState->m_nReceived == uint64(c_nChunks * c_nChunkBytes) && *pSent == c_nChunks;
 						}
 					)
 				)
 			;
 			DMibExpect(pAdoptedState->m_nReceived, ==, uint64(c_nChunks * c_nChunkBytes));
-
-			co_await fg_AllDone(Sends).f_Timeout(g_Timeout, "Timed out sending");
+			DMibExpect(*pSent, ==, c_nChunks);
 		}
 
 		{
@@ -468,8 +498,8 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 
 	DMibTestSuite("Reading Stops Before Accept") -> TCFuture<void>
 	{
-		constexpr umint c_nChunkBytes = 1024 * 1024;
-		constexpr umint c_nChunks = 32;
+		constexpr umint c_nChunkBytes = 64 * 1024;
+		constexpr umint c_nChunks = 512;
 
 		TCActor<CAsyncSocketServerActor> Server = fg_ConstructActor<CAsyncSocketServerActor>();
 		auto ServerDestroy = co_await fg_AsyncDestroy(Server);
@@ -484,36 +514,15 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 
 		TCActorInterface<CAsyncSocketActor> ServerSocket = co_await Pair.m_Accepted.f_Accept(fg_PeerCallbacks(pServerState, 0));
 
-		TCSharedPointer<NAtomic::TCAtomic<umint>> pSent = fg_Construct(0);
+		TCSharedPointer<umint> pSent = fg_Construct(0);
 		CSharedByteVector Chunk = fg_ZeroBytes(c_nChunkBytes);
 		for (umint iChunk = 0; iChunk < c_nChunks; ++iChunk)
-		{
-			ServerSocket(&CAsyncSocketActor::f_SendData, fg_TempCopy(Chunk), uint32(0)).f_Call().f_OnResultSet
-				(
-					[pSent](TCAsyncResult<void> &&_Result)
-					{
-						if (_Result)
-							pSent->f_FetchAdd(1);
-					}
-				)
-			;
-		}
+			fg_SendCounted(ServerSocket, Chunk, pSent);
 
-		// The queued chunks must exceed the kernel buffers so the sender stalls while acceptance is pending.
-		umint nSent = 0;
-		for (umint iStable = 0; iStable < 50;)
-		{
-			co_await fg_Timeout(0.01);
-			if (pSent->f_Load() == nSent)
-				++iStable;
-			else
-			{
-				nSent = pSent->f_Load();
-				iStable = 0;
-			}
-		}
-
-		DMibExpect(nSent, <, c_nChunks);
+		// The queued chunks exceed the kernel buffers, so once reads pause before acceptance the sender can't complete them all until acceptance
+		// resumes reads.
+		co_await Pair.m_Adopted.f_DebugWaitForReceivePaused().f_Timeout(g_Timeout, "Timed out waiting for reads to pause");
+		DMibExpect(*pSent, <, c_nChunks);
 
 		TCActorInterface<CAsyncSocketActor> AdoptedSocket = co_await Pair.m_Adopted.f_Accept(fg_PeerCallbacks(pAdoptedState, 0));
 
@@ -523,7 +532,7 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 				(
 					[pAdoptedState, pSent]
 					{
-						return pAdoptedState->m_nReceived == uint64(c_nChunks * c_nChunkBytes) && pSent->f_Load() == c_nChunks;
+						return pAdoptedState->m_nReceived == uint64(c_nChunks * c_nChunkBytes) && *pSent == c_nChunks;
 					}
 				)
 			)
@@ -535,10 +544,14 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 
 	DMibTestSuite("Paused Reads Before Accept Do Not Time Out") -> TCFuture<void>
 	{
-		// Short enough that the peer keeps sending for several timeouts while the connection waits for acceptance.
-		constexpr fp64 c_Timeout = 1.0;
-		constexpr umint c_nSends = 30;
-		constexpr umint c_nSendBytes = 64;
+		// Short, so the connection can wait for acceptance longer than its timeout without slowing the test.
+		constexpr fp64 c_Timeout = 0.25;
+		// The size of each read or receive completion of the adopted connection, below the data sent, so a read fills its buffer and delivers
+		// before the socket would block, and the next read pauses whether the data arrives at once or in parts.
+		constexpr umint c_nReadBytes = 4096;
+		// More than one read, and little enough for the kernel buffers, so the sends complete before acceptance.
+		constexpr umint c_nSends = 16;
+		constexpr umint c_nSendBytes = 1024;
 
 		TCActor<CAsyncSocketServerActor> Server = fg_ConstructActor<CAsyncSocketServerActor>();
 		auto ServerDestroy = co_await fg_AsyncDestroy(Server);
@@ -547,6 +560,7 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 		auto ClientDestroy = co_await fg_AsyncDestroy(Client);
 
 		co_await Client(&CAsyncSocketClientActor::f_SetDefaultTimeout, c_Timeout);
+		co_await Client(&CAsyncSocketClientActor::f_SetDefaultFragmentationSize, c_nReadBytes);
 
 		CAsyncSocketAdoptTestPair Pair = co_await fg_ConnectAdopted(Server, Client);
 
@@ -555,17 +569,37 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 
 		TCActorInterface<CAsyncSocketActor> ServerSocket = co_await Pair.m_Accepted.f_Accept(fg_PeerCallbacks(pServerState, 0));
 
-		// The first delivery waits for acceptance and pauses reads, so later sends stay unread in the kernel while the peer keeps sending.
+		// The first delivery waits for acceptance, and the next read pauses reads, so later data stays unread in the kernel.
 		CStr SendErrors;
 		for (umint iSend = 0; iSend < c_nSends; ++iSend)
 		{
 			auto SendResult = co_await ServerSocket(&CAsyncSocketActor::f_SendData, fg_ZeroBytes(c_nSendBytes), uint32(0)).f_Timeout(g_Timeout, "Timed out sending").f_Wrap();
 			if (!SendResult)
 				fg_AddStrSep(SendErrors, SendResult.f_GetExceptionStr(), "; ");
-
-			co_await fg_Timeout(0.1);
 		}
 		DMibExpect(SendErrors, ==, "");
+
+		// Reads that run without data count toward the timeout, so the connection must have paused before the wait.
+		co_await Pair.m_Adopted.f_DebugWaitForReceivePaused().f_Timeout(g_Timeout, "Timed out waiting for reads to pause");
+
+		// A connection that reads but gets no data, with twice the timeout and connected after the data reached the paused connection, times out
+		// only after the paused connection has gone half a timeout longer than its own timeout without reads, which its timer checks every half
+		// timeout.
+		co_await Client(&CAsyncSocketClientActor::f_SetDefaultTimeout, c_Timeout + c_Timeout);
+		CAsyncSocketAdoptTestPair IdlePair = co_await fg_ConnectAdopted(Server, Client);
+		TCSharedPointer<CPeerState> pIdleState = fg_Construct();
+		TCActorInterface<CAsyncSocketActor> IdleSocket = co_await IdlePair.m_Adopted.f_Accept(fg_PeerCallbacks(pIdleState, 0));
+		DMibExpectTrue
+			(
+				co_await fg_WaitUntil
+				(
+					[pIdleState]
+					{
+						return pIdleState->m_bClosed;
+					}
+				)
+			)
+		;
 
 		TCActorInterface<CAsyncSocketActor> AdoptedSocket = co_await Pair.m_Adopted.f_Accept(fg_PeerCallbacks(pAdoptedState, 0));
 
@@ -617,7 +651,9 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 		TCFutureVector<CAsyncSocketActor::CCloseInfo> ServerClose;
 		ServerSocket(&CAsyncSocketActor::f_CloseWithLinger, EAsyncSocketStatus_NormalClosure, CStr("Done"), g_Timeout) > ServerClose;
 
-		co_await fg_Timeout(0.2);
+		// The send completed, so the close shuts down the sending side at once, and after a round trip through the server socket its FIN is on
+		// the way.
+		co_await fg_RoundTrip(ServerSocket.f_GetActor());
 
 		pAdoptedState->m_bHoldReceives = true;
 		TCActorInterface<CAsyncSocketActor> AdoptedSocket = co_await Pair.m_Adopted.f_Accept(fg_PeerCallbacks(pAdoptedState, c_nMaxUnhandledReceiveBytes));
@@ -634,7 +670,7 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 				)
 			)
 		;
-		DMibExpect(pAdoptedState->m_nReceived, ==, uint64(c_nBytes));
+		DMibExpect(pAdoptedState->m_nReceivedAtClose, ==, uint64(c_nBytes));
 
 		auto ServerCloseResults = co_await fg_AllDoneWrapped(ServerClose).f_Timeout(g_Timeout, "Timed out closing");
 		for (auto &CloseResult : ServerCloseResults)

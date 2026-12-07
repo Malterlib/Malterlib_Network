@@ -124,6 +124,7 @@ namespace NMib::NNetwork
 		void f_HandleDataMessage(NContainer::CSharedByteVector &&_Data);
 		void f_CallOnReceiveData(NContainer::CSharedByteVector &&_Data);
 		bool f_IsReceivePaused() const;
+		void f_PauseReceive();
 		bool f_IsGatheringReceive() const;
 		void f_DeliverReceiveBuffer();
 		bool f_HasBufferedReceive() const;
@@ -234,6 +235,7 @@ namespace NMib::NNetwork
 #if DMibConfig_Tests_Enable
 		bool m_bDebugNoProcessing = false;
 		NContainer::TCVector<NSys::CIoStreamSegment> m_DebugHeldSegments; // Held test segments remain charged to receive backpressure.
+		NContainer::TCVector<NConcurrency::TCPromise<void>> m_DebugReceivePausedWaiters;
 #endif
 #if DMibEnableSafeCheck > 0
 		bool m_bDestroyed = false;
@@ -514,6 +516,27 @@ namespace NMib::NNetwork
 		Internal.m_bDebugNoProcessing = true;
 		Internal.m_Timeout = _Timeout;
 		Internal.f_SetupTimeout();
+
+		co_return {};
+	}
+
+	// Resolves once reads pause, at once when they are paused already, so tests can wait for the pause instead of inferring it from the peer. A wait
+	// holds the socket actor until it resolves, so it fails when the socket disconnects first, as when the unaccepted connection is dropped.
+	NConcurrency::TCFuture<void> CAsyncSocketActor::f_DebugWaitForReceivePaused()
+	{
+		if (f_IsDestroyed())
+			co_return DMibErrorInstance("Destroying socket");
+
+		auto &Internal = *mp_pInternal;
+		if (Internal.m_bReceivePaused)
+			co_return {};
+
+		if (Internal.m_State == EState_Disconnected)
+			co_return DMibErrorInstance("Socket disconnected before reads paused");
+
+		NConcurrency::TCPromiseFuturePair<void> Paused;
+		Internal.m_DebugReceivePausedWaiters.f_Insert(fg_Move(Paused.m_Promise));
+		co_await fg_Move(Paused.m_Future);
 
 		co_return {};
 	}
@@ -991,6 +1014,13 @@ namespace NMib::NNetwork
 			Internal.m_OutgoingDataPromises.clear();
 
 		Internal.m_State = EState_Disconnected;
+
+#if DMibConfig_Tests_Enable
+		// Reads never pause once disconnected.
+		auto DebugReceivePausedWaiters = fg_Move(Internal.m_DebugReceivePausedWaiters);
+		for (auto &Waiter : DebugReceivePausedWaiters)
+			Waiter.f_SetException(DMibErrorInstance("Socket disconnected before reads paused"));
+#endif
 
 		// Keep the timeout while disconnected output drains; a peer that stops reading must not retain backlog promises forever.
 		if (!Internal.m_pSocket || (!Internal.m_nOutgoingQueuedBytes && !Internal.m_nSendOpsInFlight))
@@ -1500,7 +1530,7 @@ namespace NMib::NNetwork
 		// terminal segment, which can release the close notification. Segments that arrive after a fatal close removed the socket are dropped below.
 		if (!_bHeldOnly && Internal.m_pSocket && (Internal.f_IsReceivePaused() || !Internal.m_PausedSegments.f_IsEmpty()))
 		{
-			Internal.m_bReceivePaused = true;
+			Internal.f_PauseReceive();
 			Internal.m_PausedSegments.f_Insert(fg_Move(_Segment));
 			return;
 		}
@@ -1896,6 +1926,17 @@ namespace NMib::NNetwork
 		return m_Callbacks.m_nMaxUnhandledReceiveBytes && m_nUnhandledReceiveBytes >= m_Callbacks.m_nMaxUnhandledReceiveBytes;
 	}
 
+	void CAsyncSocketActor::CInternal::f_PauseReceive()
+	{
+		m_bReceivePaused = true;
+
+#if DMibConfig_Tests_Enable
+		auto Waiters = fg_Move(m_DebugReceivePausedWaiters);
+		for (auto &Waiter : Waiters)
+			Waiter.f_SetResult();
+#endif
+	}
+
 	bool CAsyncSocketActor::CInternal::f_IsGatheringReceive() const
 	{
 		return m_Callbacks.m_nMaxUnhandledReceiveBytes && m_nUnhandledReceiveBytes;
@@ -2240,7 +2281,9 @@ namespace NMib::NNetwork
 
 		// A close report can overtake unread data while reads are paused. A held close waits for the pending receive handlers to finish, and the
 		// socket doesn't bound how long they take: a consumer whose handlers can stall, such as on a peer that stops reading, bounds them itself.
-		// This includes a handler that awaits a send on this socket, since a held close doesn't fail the pending sends.
+		// This includes a handler that awaits a send on this socket, since a held close doesn't fail the pending sends. A held peer close and a
+		// held reset are handled together, the peer close first, so a reset after the peer closed reports a normal closure, as it does when the
+		// peer close is handled before the reset arrives.
 		if (Internal.m_bReceivePaused && !Internal.f_GetCompletionIoReceive())
 		{
 			NNetwork::ENetTCPState HeldStates = NNetwork::ENetTCPState_Read | NNetwork::ENetTCPState_Closed | NNetwork::ENetTCPState_RemoteClosed;
@@ -2356,7 +2399,7 @@ namespace NMib::NNetwork
 								fp_ProcessIncoming();
 
 							// A pause can leave unread data without another readiness report. Resuming must try a read directly.
-							Internal.m_bReceivePaused = true;
+							Internal.f_PauseReceive();
 							break;
 						}
 
