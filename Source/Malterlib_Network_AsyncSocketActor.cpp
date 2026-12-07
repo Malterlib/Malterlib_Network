@@ -598,48 +598,86 @@ namespace NMib::NNetwork
 		if (Internal.m_UpgradeSocketPromise)
 			co_return DMibErrorInstance("Socket upgrade already in progress");
 
-		NStorage::TCUniquePointer<NNetwork::ICSocket> pNewSocket = _fSocketFactory(_Hostname);
+		// Do not activate completion I/O while an upgrade can still replace the transport.
+		DMibFastCheck(!Internal.m_bCompletionIo && !Internal.m_bReceiveStreamActive && !Internal.m_nSendOpsInFlight);
+
+		NStorage::TCUniquePointer<NNetwork::ICSocket> pNewSocket;
+		NNetwork::CSocket Socket;
+		{
+			// A socket factory only constructs a socket, and a transport that can't hand its socket over refuses with a network exception, so an
+			// exception from them other than these is a programming error that crashes. A failure here leaves the connection as it was.
+			auto CaptureScope = co_await NConcurrency::g_CaptureExceptions.f_Specific<NCryptography::CExceptionCryptography, NNetwork::CExceptionNet>();
+
+			NException::CDisableExceptionTraceScope DisableExceptionTrace;
+			pNewSocket = _fSocketFactory(_Hostname);
+
+			// Move the platform socket without deregistering; an upgrade retains its loop and needs no inheritable handle.
+			Socket = Internal.m_pSocket->f_GiveUpSocket();
+		}
+
+		Internal.m_pSocket.f_Clear();
 		Internal.m_bUpgradeRequired = false;
 
 		auto DeferredTCPState = fg_Exchange(Internal.m_DeferredTCPState, NNetwork::ENetTCPState_None);
 
-		// Do not activate completion I/O while an upgrade can still replace the transport.
-		DMibFastCheck(!Internal.m_bCompletionIo && !Internal.m_bReceiveStreamActive && !Internal.m_nSendOpsInFlight);
-
-		// Move the platform socket without deregistering; an upgrade retains its loop and needs no inheritable handle.
 		NConcurrency::TCActor<CAsyncSocketActor> ThisActor = fg_ThisActor(this);
-
-		NNetwork::CSocket Socket = Internal.m_pSocket->f_GiveUpSocket();
-		Internal.m_pSocket.f_Clear();
-
-		pNewSocket->f_AdoptSocket
-			(
-				fg_Move(Socket)
-				, [WeakThis = ThisActor.f_Weak()](NNetwork::ENetTCPState _StateAdded)
-				{
-					auto This = WeakThis.f_Lock();
-					if (!This)
-						return;
-					DMibLogWarningOrDiscardResult(This.f_Bind<&CAsyncSocketActor::fp_StateAdded>(_StateAdded), "Mib/Network", "Reporting the socket state to the connection actor failed");
-				}
-			)
-		;
-
-		Internal.m_pSocket = fg_Move(pNewSocket);
-
-		if (Internal.m_pSocket)
-		{
-			Internal.m_pSocket->f_SetTransferSizeHint(fg_Max(Internal.m_FramentationSize, umint(4096)) + gc_SocketFramingMargin);
-			Internal.m_pSocket->f_SetSendWindow(Internal.f_SendWindowBytes(), Internal.m_nSendWindowBytes != 0);
-		}
 
 		Internal.m_State = EState_None;
 
 		auto Future = Internal.m_UpgradeSocketPromise.f_CreateNew().f_Future();
 
-		fp_CheckHandshake(Internal);
+		// Adopting the socket and the handshake steps can run callbacks of the new socket, such as TLS authentication, which report failures as these
+		// exceptions. A failure ends the connection, as a failed handshake does on later reads and writes, and so fails the upgrade.
+		NStorage::TCOptional<NStr::CStr> HandshakeError;
+		try
+		{
+			NException::CDisableExceptionTraceScope DisableExceptionTrace;
 
-		if (DeferredTCPState)
+			pNewSocket->f_AdoptSocket
+				(
+					fg_Move(Socket)
+					, [WeakThis = ThisActor.f_Weak()](NNetwork::ENetTCPState _StateAdded)
+					{
+						auto This = WeakThis.f_Lock();
+						if (!This)
+							return;
+						DMibLogWarningOrDiscardResult
+							(
+								This.f_Bind<&CAsyncSocketActor::fp_StateAdded>(_StateAdded)
+								, "Mib/Network"
+								, "Reporting the socket state to the connection actor failed"
+							)
+						;
+					}
+				)
+			;
+
+			Internal.m_pSocket = fg_Move(pNewSocket);
+
+			if (Internal.m_pSocket)
+			{
+				Internal.m_pSocket->f_SetTransferSizeHint(fg_Max(Internal.m_FramentationSize, umint(4096)) + gc_SocketFramingMargin);
+				Internal.m_pSocket->f_SetSendWindow(Internal.f_SendWindowBytes(), Internal.m_nSendWindowBytes != 0);
+			}
+
+			fp_CheckHandshake(Internal);
+		}
+		catch (NCryptography::CExceptionCryptography const &_Exception)
+		{
+			HandshakeError = _Exception.f_GetErrorStr();
+		}
+		catch (NNetwork::CExceptionNet const &_Exception)
+		{
+			HandshakeError = _Exception.f_GetErrorStr();
+		}
+
+		if (HandshakeError)
+		{
+			// A new socket whose adoption failed was not given to the connection
+			pNewSocket.f_Clear();
+			fp_Disconnect(EAsyncSocketStatus_AbnormalClosure, NStr::fg_Format("Socket error: {}", *HandshakeError), true, EAsyncSocketCloseOrigin_Remote);
+		}
+		else if (DeferredTCPState)
 			fp_ProcessState(DeferredTCPState);
 
 		co_await NConcurrency::ECoroutineFlag_BreakSelfReference;
@@ -902,7 +940,21 @@ namespace NMib::NNetwork
 				CFinishConnectionResult Result;
 				Result.m_Result = EFinishConnectionResult_Error;
 				if (Internal.m_pSocket)
-					Result.m_ConnectionInfo.m_pSocketInfo = Internal.m_pSocket->f_GetConnectionInfo();
+				{
+					// The connection can be failing because collecting its information failed, as when TLS can't export its channel binding, so
+					// a failed connection whose information can't be collected reports none.
+					try
+					{
+						NException::CDisableExceptionTraceScope DisableExceptionTrace;
+						Result.m_ConnectionInfo.m_pSocketInfo = Internal.m_pSocket->f_GetConnectionInfo();
+					}
+					catch (NCryptography::CExceptionCryptography const &)
+					{
+					}
+					catch (NNetwork::CExceptionNet const &)
+					{
+					}
+				}
 				Result.m_ConnectionInfo.m_PeerAddress = Internal.m_PeerAddress;
 				Result.m_ConnectionInfo.m_ErrorStatus = _Status;
 				Result.m_ConnectionInfo.m_Error = _Reason;
@@ -2090,12 +2142,15 @@ namespace NMib::NNetwork
 		if (!_Internal.m_pSocket->f_HandshakeDone())
 			return;
 
+		// Collecting the connection information can fail, as when TLS can't export its channel binding. It is collected before the connection
+		// counts as connected or upgraded, so that the disconnect the failure leads to fails the connection or the upgrade.
+		NStorage::TCUniquePointer<NNetwork::ICSocketConnectionInfo> pSocketInfo;
+		if ((_Internal.m_UpgradeSocketPromise || !_Internal.m_FinishConnectionPromise.f_IsSet()) && _Internal.m_pSocket)
+			pSocketInfo = _Internal.m_pSocket->f_GetConnectionInfo();
+
 		_Internal.m_State = EState_Connected;
 		if (_Internal.m_UpgradeSocketPromise)
 		{
-			NStorage::TCUniquePointer<NNetwork::ICSocketConnectionInfo> pSocketInfo;
-			if (_Internal.m_pSocket)
-				pSocketInfo = _Internal.m_pSocket->f_GetConnectionInfo();
 			_Internal.m_UpgradeSocketPromise->f_SetResult(fg_Move(pSocketInfo));
 			_Internal.m_UpgradeSocketPromise.f_Clear();
 		}
@@ -2103,8 +2158,7 @@ namespace NMib::NNetwork
 		{
 			CFinishConnectionResult Result;
 			Result.m_Result = EFinishConnectionResult_Success;
-			if (_Internal.m_pSocket)
-				Result.m_ConnectionInfo.m_pSocketInfo = _Internal.m_pSocket->f_GetConnectionInfo();
+			Result.m_ConnectionInfo.m_pSocketInfo = fg_Move(pSocketInfo);
 			Result.m_ConnectionInfo.m_PeerAddress = _Internal.m_PeerAddress;
 
 			_Internal.m_FinishConnectionPromise.f_SetResult(fg_Move(Result));
