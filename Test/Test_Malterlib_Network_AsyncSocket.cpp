@@ -7,6 +7,7 @@
 #include <Mib/Network/Sockets/TCP>
 #include <Mib/Network/Sockets/SSL>
 #include <Mib/Cryptography/Certificate>
+#include <Mib/Cryptography/Exception>
 #include <Mib/Cryptography/RandomID>
 #include <Mib/Concurrency/Actor/Timer>
 #include <Mib/Concurrency/AsyncDestroy>
@@ -142,6 +143,52 @@ namespace
 		void f_SetOnStateChange(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
 
 		static NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> fs_ReadAtClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange);
+	};
+
+	enum class EUpgradeFailure
+	{
+		mc_Factory
+		, mc_Release
+		, mc_Handover
+		, mc_Handshake
+		, mc_ConnectionInfo
+		, mc_PeerClose
+	};
+
+	// Simulate a peer rejection during adoption or the first handshake step, a failure to export the TLS channel binding, or a handshake that never
+	// finishes.
+	struct CFailingUpgradeSocket : CForwardingSocket
+	{
+		CFailingUpgradeSocket(TCUniquePointer<ICSocket> &&_pSocket, EUpgradeFailure _Failure);
+
+		bool f_HandshakeDone() const override;
+		void f_AdoptSocket(CSocket &&_Socket, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+		CSocketOperationResult f_Send(void const *_pData, umint _nBytes) override;
+		TCUniquePointer<ICSocketConnectionInfo> f_GetConnectionInfo() const override;
+
+		EUpgradeFailure m_Failure;
+		bool m_bFailed = false;
+	};
+
+	struct CRefuseHandoverListenSocket : CForwardingSocket
+	{
+		using CForwardingSocket::CForwardingSocket;
+
+		TCUniquePointer<ICSocket> f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+	};
+
+	struct CFailingConnectionInfoListenSocket : CForwardingSocket
+	{
+		using CForwardingSocket::CForwardingSocket;
+
+		TCUniquePointer<ICSocket> f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) override;
+	};
+
+	enum class EConnectionInfoFailure
+	{
+		mc_Connect
+		, mc_Adopt
+		, mc_Accept
 	};
 
 	CForwardingSocket::CForwardingSocket(TCUniquePointer<ICSocket> &&_pSocket)
@@ -467,6 +514,62 @@ namespace
 		m_pSocket->f_SetOnStateChange(fs_ReadAtClose(fg_Move(_fOnStateChange)));
 	}
 
+	CFailingUpgradeSocket::CFailingUpgradeSocket(TCUniquePointer<ICSocket> &&_pSocket, EUpgradeFailure _Failure)
+		: CForwardingSocket(fg_Move(_pSocket))
+		, m_Failure(_Failure)
+	{
+	}
+
+	bool CFailingUpgradeSocket::f_HandshakeDone() const
+	{
+		return m_Failure != EUpgradeFailure::mc_PeerClose && CForwardingSocket::f_HandshakeDone();
+	}
+
+	void CFailingUpgradeSocket::f_AdoptSocket(CSocket &&_Socket, NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		CForwardingSocket::f_AdoptSocket(fg_Move(_Socket), fg_Move(_fOnStateChange));
+
+		if (m_Failure == EUpgradeFailure::mc_Handover)
+			DMibErrorCryptography("The test socket rejected the peer during adoption");
+	}
+
+	CSocketOperationResult CFailingUpgradeSocket::f_Send(void const *_pData, umint _nBytes)
+	{
+		if (m_Failure == EUpgradeFailure::mc_Handshake && !m_bFailed)
+		{
+			m_bFailed = true;
+			DMibErrorNet("The test socket rejected the peer during the handshake");
+		}
+
+		return CForwardingSocket::f_Send(_pData, _nBytes);
+	}
+
+	TCUniquePointer<ICSocketConnectionInfo> CFailingUpgradeSocket::f_GetConnectionInfo() const
+	{
+		if (m_Failure == EUpgradeFailure::mc_ConnectionInfo)
+			DMibErrorCryptography("Failed to export TLS channel binding");
+
+		return CForwardingSocket::f_GetConnectionInfo();
+	}
+
+	TCUniquePointer<ICSocket> CRefuseHandoverListenSocket::f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		TCUniquePointer<ICSocket> pAccepted = m_pSocket->f_Accept(fg_Move(_fOnStateChange));
+		if (!pAccepted)
+			return pAccepted;
+
+		return fg_Construct<CForwardingSocket>(fg_Move(pAccepted));
+	}
+
+	TCUniquePointer<ICSocket> CFailingConnectionInfoListenSocket::f_Accept(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange)
+	{
+		TCUniquePointer<ICSocket> pAccepted = m_pSocket->f_Accept(fg_Move(_fOnStateChange));
+		if (!pAccepted)
+			return pAccepted;
+
+		return fg_Construct<CFailingUpgradeSocket>(fg_Move(pAccepted), EUpgradeFailure::mc_ConnectionInfo);
+	}
+
 	auto CReadAtCloseSocket::fs_ReadAtClose(NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)> &&_fOnStateChange) -> NFunction::TCFunctionMovable<void (ENetTCPState _StateAdded)>
 	{
 		return [fOnStateChange = fg_Move(_fOnStateChange)](ENetTCPState _StateAdded) mutable
@@ -619,6 +722,8 @@ private:
 	void fp_TestCloseWhenCompletionStartsInReadLoop();
 	void fp_TestCorruptRecordEndsStream(bool _bHeldUntilPeerReset);
 	void fp_TestUpgradeToSSL(bool _bHandshakeWithData = false);
+	void fp_TestUpgradeFailure(EUpgradeFailure _Failure);
+	void fp_TestConnectionInfoFailure(EConnectionInfoFailure _Failure);
 };
 
 CAsyncSocketUpgradeCheckResult CAsyncSocket_Tests::fs_CheckUpgradeMessage(CPagedByteVector const &_Data, CStr const &_UpgradeMessage)
@@ -719,6 +824,15 @@ void CAsyncSocket_Tests::f_DoTests()
 		fp_TestDeferredBytesBeforeAcceptClose();
 		fp_TestUpgradeToSSL();
 		fp_TestUpgradeToSSL(true);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_Factory);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_Release);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_Handover);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_Handshake);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_ConnectionInfo);
+		fp_TestUpgradeFailure(EUpgradeFailure::mc_PeerClose);
+		fp_TestConnectionInfoFailure(EConnectionInfoFailure::mc_Connect);
+		fp_TestConnectionInfoFailure(EConnectionInfoFailure::mc_Adopt);
+		fp_TestConnectionInfoFailure(EConnectionInfoFailure::mc_Accept);
 		fp_TestCorruptRecordEndsStream(false);
 		fp_TestCorruptRecordEndsStream(true);
 		fp_TestRetainedDeliveries();
@@ -1742,6 +1856,486 @@ void CAsyncSocket_Tests::fp_TestUpgradeCheckDeferredBytes()
 		)
 	;
 	DMibExpectFalse(bTimedOut);
+}
+
+void CAsyncSocket_Tests::fp_TestUpgradeFailure(EUpgradeFailure _Failure)
+{
+	CStr Case;
+	switch (_Failure)
+	{
+	case EUpgradeFailure::mc_Factory: Case = "Factory"; break;
+	case EUpgradeFailure::mc_Release: Case = "Release"; break;
+	case EUpgradeFailure::mc_Handover: Case = "Handover"; break;
+	case EUpgradeFailure::mc_Handshake: Case = "Handshake"; break;
+	case EUpgradeFailure::mc_ConnectionInfo: Case = "Connection Info"; break;
+	case EUpgradeFailure::mc_PeerClose: Case = "Peer Close"; break;
+	}
+	DMibTestPath("Upgrade Failure In {}"_f << Case);
+
+	CActorRunLoopTestHelper RunLoopHelper;
+	struct CUpgradeFailureState
+	{
+		CMutual m_Lock;
+		TCActorInterface<CAsyncSocketActor> m_ServerSocket;
+		TCActorInterface<CAsyncSocketActor> m_ClientSocket;
+		CStr m_ServerBuffer;
+		CStr m_ServerCloseReason;
+		EAsyncSocketStatus m_ServerCloseStatus = EAsyncSocketStatus_None;
+		bool m_bServerAccepted = false;
+		bool m_bServerReceivedStartTLS = false;
+		bool m_bServerClosed = false;
+		bool m_bUpgradeStarted = false;
+	};
+
+	TCSharedPointerSupportWeak<CUpgradeFailureState> pState = fg_Construct();
+	TCWeakPointer<CUpgradeFailureState> pStateWeak = pState;
+	auto fTextBuffer = [](CStr const &_Text)
+		{
+			CIOByteVector Buffer;
+			Buffer.f_Insert((uint8 const *)_Text.f_GetStr(), _Text.f_GetLen());
+			return CSharedByteVector(fg_Move(Buffer));
+		}
+	;
+	auto fWaitForCondition = [&](auto const &_fCondition)
+		{
+			NTime::CStopwatch Stopwatch;
+			Stopwatch.f_Start();
+			while (true)
+			{
+				if (_fCondition())
+					return false;
+
+				RunLoopHelper.m_pRunLoop->f_WaitOnceTimeout(0.05);
+				if (Stopwatch.f_GetTime() > g_Timeout)
+					return true;
+			}
+		}
+	;
+
+	TCActor<CAsyncSocketServerActor> ServerActor = fg_ConstructActor<CAsyncSocketServerActor>();
+	TCActor<CAsyncSocketClientActor> ClientActor = fg_ConstructActor<CAsyncSocketClientActor>();
+	auto Cleanup = g_OnScopeExit / [&]
+		{
+			pState->m_ClientSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			pState->m_ServerSocket.f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ClientActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ServerActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
+
+	FAsyncSocketUpgradeCheckFactory fCheckUpgradeFactory = []() -> FAsyncSocketUpgradeCheck
+		{
+			return [](CPagedByteVector const &_Data) -> CAsyncSocketUpgradeCheckResult
+				{
+					return fs_CheckUpgradeMessage(_Data, "STARTTLS");
+				}
+			;
+		}
+	;
+	ServerActor(&CAsyncSocketServerActor::f_SetDefaultUpgradeCheckFactory, fCheckUpgradeFactory).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	CAsyncSocketServerCallbacks ServerCallbacks;
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+		{
+			CAsyncSocketCallbacks SocketCallbacks;
+			SocketCallbacks.m_fOnReceiveData = g_ActorFunctor / [pStateWeak](CSharedByteVector _Data) -> TCFuture<void>
+				{
+					auto pState = pStateWeak.f_Lock();
+					if (!pState)
+						co_return {};
+
+					DMibLock(pState->m_Lock);
+					pState->m_ServerBuffer.f_AddStr((ch8 const *)_Data.f_GetArray(), _Data.f_GetLen());
+					if (pState->m_ServerBuffer == "STARTTLS")
+						pState->m_bServerReceivedStartTLS = true;
+
+					co_return {};
+				}
+			;
+			SocketCallbacks.m_fOnClose = g_ActorFunctor / [pStateWeak](EAsyncSocketStatus _Status, CStr _Message, EAsyncSocketCloseOrigin _Origin) -> TCFuture<void>
+				{
+					if (auto pState = pStateWeak.f_Lock())
+					{
+						DMibLock(pState->m_Lock);
+						pState->m_ServerCloseStatus = _Status;
+						pState->m_ServerCloseReason = fg_Move(_Message);
+						pState->m_bServerClosed = true;
+					}
+					co_return {};
+				}
+			;
+
+			auto Socket = co_await _Connection.f_Accept(fg_Move(SocketCallbacks));
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerSocket = fg_Move(Socket);
+				pState->m_bServerAccepted = true;
+			}
+
+			co_return {};
+		}
+	;
+
+	FVirtualSocketFactory fListenFactory = CSocket_TCP::fs_GetFactory();
+	if (_Failure == EUpgradeFailure::mc_Release)
+	{
+		fListenFactory = [](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+			{
+				return fg_Construct<CRefuseHandoverListenSocket>(CSocket_TCP::fs_GetFactory()(_Hostname));
+			}
+		;
+	}
+
+	CNetAddressTCPv4 ListenAddress;
+	ListenAddress.f_SetLocalhost();
+	ListenAddress.m_Port = 0;
+	auto ListenResult = ServerActor
+		(
+			&CAsyncSocketServerActor::f_StartListenAddress
+			, fg_CreateVector<CNetAddress>(ListenAddress)
+			, ENetFlag_None
+			, fg_Move(ServerCallbacks)
+			, fg_Move(fListenFactory)
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	auto CleanupListen = g_OnScopeExit / [&]
+		{
+			ListenResult.m_Subscription.f_Clear();
+		}
+	;
+	DMibExpect(ListenResult.m_ListenPorts.f_GetLen(), ==, 1)(NTest::ETest_FailAndStop);
+
+	CAsyncSocketNewClientConnection NewClientConnection = ClientActor
+		(
+			&CAsyncSocketClientActor::f_Connect
+			, CStr("localhost")
+			, CStr()
+			, ENetAddressType_TCPv4
+			, ListenResult.m_ListenPorts[0]
+			, CSocket_TCP::fs_GetFactory()
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	CAsyncSocketCallbacks ClientCallbacks;
+	pState->m_ClientSocket = NewClientConnection.f_Accept(fg_Move(ClientCallbacks)).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+	pState->m_ClientSocket(&CAsyncSocketActor::f_SendData, fTextBuffer("STARTTLS"), 0).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+
+	bool bTimedOut = fWaitForCondition
+		(
+			[&]
+			{
+				DMibLock(pState->m_Lock);
+				return pState->m_bServerAccepted && pState->m_bServerReceivedStartTLS;
+			}
+		)
+	;
+	DMibExpectFalse(bTimedOut)(NTest::ETest_FailAndStop);
+
+	FVirtualSocketFactory fFailingFactory = [_Failure, pStateWeak](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+		{
+			if (_Failure == EUpgradeFailure::mc_Factory)
+				DMibErrorCryptography("Socket factory failed");
+
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_bUpgradeStarted = true;
+			}
+
+			return fg_Construct<CFailingUpgradeSocket>(CSocket_TCP::fs_GetFactory()(_Hostname), _Failure);
+		}
+	;
+
+	CStr UpgradeError;
+	try
+	{
+		auto Upgrade = pState->m_ServerSocket(&CAsyncSocketActor::f_UpgradeSocket, fFailingFactory, CStr()).f_Call();
+		if (_Failure == EUpgradeFailure::mc_PeerClose)
+		{
+			// The peer has to close during the handshake. An earlier close would refuse the upgrade.
+			bool bStartTimedOut = fWaitForCondition
+				(
+					[&]
+					{
+						DMibLock(pState->m_Lock);
+						return pState->m_bUpgradeStarted;
+					}
+				)
+			;
+			DMibExpectFalse(bStartTimedOut);
+			pState->m_ClientSocket(&CAsyncSocketActor::f_Close, EAsyncSocketStatus_NormalClosure, CStr("Done")).f_DiscardResult();
+		}
+		fg_Move(Upgrade).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+	}
+	catch (NException::CExceptionBase const &_Exception)
+	{
+		UpgradeError = _Exception.f_GetErrorStr();
+	}
+
+	switch (_Failure)
+	{
+	case EUpgradeFailure::mc_Factory:
+	case EUpgradeFailure::mc_Release:
+		{
+			CStr ExpectedError = _Failure == EUpgradeFailure::mc_Factory ? "Socket factory failed" : "This transport cannot hand its socket over";
+			DMibExpect(UpgradeError, ==, ExpectedError);
+
+			// The old transport still owns the socket and must remain able to send.
+			pState->m_ServerSocket(&CAsyncSocketActor::f_SendData, fTextBuffer("Plain"), 0).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			DMibLock(pState->m_Lock);
+			DMibExpectFalse(pState->m_bServerClosed);
+		}
+		break;
+	case EUpgradeFailure::mc_Handover:
+	case EUpgradeFailure::mc_Handshake:
+	case EUpgradeFailure::mc_ConnectionInfo:
+	case EUpgradeFailure::mc_PeerClose:
+		{
+			CStr ExpectedError;
+			switch (_Failure)
+			{
+			case EUpgradeFailure::mc_Handover: ExpectedError = "Socket error: The test socket rejected the peer during adoption"; break;
+			case EUpgradeFailure::mc_Handshake: ExpectedError = "Socket error: The test socket rejected the peer during the handshake"; break;
+			case EUpgradeFailure::mc_PeerClose: ExpectedError = UpgradeError; break; // The reason depends on the platform.
+			default: ExpectedError = "Socket error: Failed to export TLS channel binding"; break;
+			}
+			DMibExpect(UpgradeError, ==, ExpectedError);
+			DMibExpect(UpgradeError, !=, "");
+
+			bool bCloseTimedOut = fWaitForCondition
+				(
+					[&]
+					{
+						DMibLock(pState->m_Lock);
+						return pState->m_bServerClosed;
+					}
+				)
+			;
+			DMibExpectFalse(bCloseTimedOut);
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_ServerCloseStatus, ==, _Failure == EUpgradeFailure::mc_PeerClose ? EAsyncSocketStatus_NormalClosure : EAsyncSocketStatus_AbnormalClosure);
+			DMibExpect(pState->m_ServerCloseReason, ==, ExpectedError);
+		}
+		break;
+	}
+}
+
+void CAsyncSocket_Tests::fp_TestConnectionInfoFailure(EConnectionInfoFailure _Failure)
+{
+	CStr Case;
+	switch (_Failure)
+	{
+	case EConnectionInfoFailure::mc_Connect: Case = "Connect"; break;
+	case EConnectionInfoFailure::mc_Adopt: Case = "Adopt"; break;
+	case EConnectionInfoFailure::mc_Accept: Case = "Accept"; break;
+	}
+	DMibTestPath("Connection Info Failure In {}"_f << Case);
+
+	CStr const ExpectedError = "Socket error: Failed to export TLS channel binding";
+
+	CActorRunLoopTestHelper RunLoopHelper;
+	struct CConnectionInfoFailureState
+	{
+		CMutual m_Lock;
+		TCVector<CAsyncSocketNewServerConnection> m_ServerConnections;
+		CInheritedSocketHandle m_AdoptHandle;
+		CStr m_ServerFailedError;
+		bool m_bAdoptHandleReady = false;
+		bool m_bServerFailed = false;
+	};
+
+	TCSharedPointerSupportWeak<CConnectionInfoFailureState> pState = fg_Construct();
+	TCWeakPointer<CConnectionInfoFailureState> pStateWeak = pState;
+	auto fWaitForCondition = [&](auto const &_fCondition)
+		{
+			NTime::CStopwatch Stopwatch;
+			Stopwatch.f_Start();
+			while (true)
+			{
+				if (_fCondition())
+					return false;
+
+				RunLoopHelper.m_pRunLoop->f_WaitOnceTimeout(0.05);
+				if (Stopwatch.f_GetTime() > g_Timeout)
+					return true;
+			}
+		}
+	;
+
+	TCActor<CAsyncSocketServerActor> ServerActor = fg_ConstructActor<CAsyncSocketServerActor>();
+	TCActor<CAsyncSocketClientActor> ClientActor = fg_ConstructActor<CAsyncSocketClientActor>();
+	auto Cleanup = g_OnScopeExit / [&]
+		{
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerConnections.f_Clear();
+			}
+			fg_Move(ClientActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+			fg_Move(ServerActor).f_Destroy().f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+		}
+	;
+
+	CAsyncSocketServerCallbacks ServerCallbacks;
+	// Keep server connections pending so a rejection cannot mask the client's connection information error.
+	ServerCallbacks.m_fNewConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketNewServerConnection _Connection) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerConnections.f_Insert(fg_Move(_Connection));
+			}
+			co_return {};
+		}
+	;
+	ServerCallbacks.m_fFailedConnection = g_ActorFunctor / [pStateWeak](CAsyncSocketActor::CConnectionInfo _ConnectionInfo) -> TCFuture<void>
+		{
+			if (auto pState = pStateWeak.f_Lock())
+			{
+				DMibLock(pState->m_Lock);
+				pState->m_ServerFailedError = _ConnectionInfo.m_Error;
+				pState->m_bServerFailed = true;
+			}
+			co_return {};
+		}
+	;
+
+	FVirtualSocketFactory fListenFactory = CSocket_TCP::fs_GetFactory();
+	if (_Failure == EConnectionInfoFailure::mc_Accept)
+	{
+		fListenFactory = [](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+			{
+				return fg_Construct<CFailingConnectionInfoListenSocket>(CSocket_TCP::fs_GetFactory()(_Hostname));
+			}
+		;
+	}
+
+	CNetAddressTCPv4 ListenAddress;
+	ListenAddress.f_SetLocalhost();
+	ListenAddress.m_Port = 0;
+	auto ListenResult = ServerActor
+		(
+			&CAsyncSocketServerActor::f_StartListenAddress
+			, fg_CreateVector<CNetAddress>(ListenAddress)
+			, ENetFlag_None
+			, fg_Move(ServerCallbacks)
+			, fg_Move(fListenFactory)
+		)
+		.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+	;
+	auto CleanupListen = g_OnScopeExit / [&]
+		{
+			ListenResult.m_Subscription.f_Clear();
+		}
+	;
+	DMibExpect(ListenResult.m_ListenPorts.f_GetLen(), ==, 1)(NTest::ETest_FailAndStop);
+
+	FVirtualSocketFactory fFailingFactory = [](CStr const &_Hostname) -> TCUniquePointer<ICSocket>
+		{
+			return fg_Construct<CFailingUpgradeSocket>(CSocket_TCP::fs_GetFactory()(_Hostname), EUpgradeFailure::mc_ConnectionInfo);
+		}
+	;
+
+	switch (_Failure)
+	{
+	case EConnectionInfoFailure::mc_Connect:
+	case EConnectionInfoFailure::mc_Adopt:
+		{
+			CStr ConnectError;
+			try
+			{
+				if (_Failure == EConnectionInfoFailure::mc_Connect)
+				{
+					ClientActor(&CAsyncSocketClientActor::f_Connect, CStr("localhost"), CStr(), ENetAddressType_TCPv4, ListenResult.m_ListenPorts[0], fg_Move(fFailingFactory))
+						.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+					;
+				}
+				else
+				{
+					CSocket Socket;
+					Socket.f_Connect(CSocket::fs_ResolveAddress("127.0.0.1:{}"_f << ListenResult.m_ListenPorts[0]), nullptr, g_Timeout);
+					Socket.f_GiveUpForInheritAsync
+						(
+							[pStateWeak](void *_pSocketHandle)
+							{
+								CInheritedSocketHandle Handle(_pSocketHandle);
+								if (auto pState = pStateWeak.f_Lock())
+								{
+									DMibLock(pState->m_Lock);
+									pState->m_AdoptHandle = fg_Move(Handle);
+									pState->m_bAdoptHandleReady = true;
+								}
+							}
+						)
+					;
+
+					bool bHandleTimedOut = fWaitForCondition
+						(
+							[&]
+							{
+								DMibLock(pState->m_Lock);
+								return pState->m_bAdoptHandleReady;
+							}
+						)
+					;
+					DMibExpectFalse(bHandleTimedOut)(NTest::ETest_FailAndStop);
+
+					CInheritedSocketHandle Handle;
+					{
+						DMibLock(pState->m_Lock);
+						Handle = fg_Move(pState->m_AdoptHandle);
+					}
+
+					ClientActor(&CAsyncSocketClientActor::f_AdoptConnection, fg_Move(Handle), fg_Move(fFailingFactory)).f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout);
+				}
+			}
+			catch (NException::CExceptionBase const &_Exception)
+			{
+				ConnectError = _Exception.f_GetErrorStr();
+			}
+
+			DMibExpect(ConnectError, ==, ExpectedError);
+		}
+		break;
+	case EConnectionInfoFailure::mc_Accept:
+		{
+			// The server can fail before or after the client connects. Keep any successful connection alive so a client close cannot mask the server error.
+			TCOptional<CAsyncSocketNewClientConnection> NewClientConnection;
+			try
+			{
+				NewClientConnection = ClientActor
+					(
+						&CAsyncSocketClientActor::f_Connect
+						, CStr("localhost")
+						, CStr()
+						, ENetAddressType_TCPv4
+						, ListenResult.m_ListenPorts[0]
+						, CSocket_TCP::fs_GetFactory()
+					)
+					.f_CallSync(RunLoopHelper.m_pRunLoop, g_Timeout)
+				;
+			}
+			catch (NException::CExceptionBase const &)
+			{
+			}
+
+			bool bFailedTimedOut = fWaitForCondition
+				(
+					[&]
+					{
+						DMibLock(pState->m_Lock);
+						return pState->m_bServerFailed;
+					}
+				)
+			;
+			DMibExpectFalse(bFailedTimedOut);
+			DMibLock(pState->m_Lock);
+			DMibExpect(pState->m_ServerFailedError, ==, ExpectedError);
+			DMibExpect(pState->m_ServerConnections.f_GetLen(), ==, 0);
+		}
+		break;
+	}
 }
 
 void CAsyncSocket_Tests::fp_TestUpgradeCheckRemoteCloseFlush()
