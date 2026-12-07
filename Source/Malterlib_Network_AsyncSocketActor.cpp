@@ -101,7 +101,7 @@ namespace NMib::NNetwork
 
 		CInternal
 			(
-				CAsyncSocketActor *_pThis
+				DMibOwnActor CAsyncSocketActor *_pThis
 				, bool _bClient
 				, umint _MaxMessageSize
 				, umint _FragmentationSize
@@ -155,7 +155,7 @@ namespace NMib::NNetwork
 		// A continuation carries no reservation of its own
 		static constexpr umint mc_iNoReservation = umint(-1);
 
-		CAsyncSocketActor *m_pThis = nullptr;
+		DMibOwnActor CAsyncSocketActor *m_pThis = nullptr;
 		NStorage::TCUniquePointer<NNetwork::ICSocket> m_pSocket;
 		NMib::NSys::CIoSubSystem *m_pIo = &NMib::NSys::fg_IoSubSystem();
 
