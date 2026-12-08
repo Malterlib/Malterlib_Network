@@ -86,8 +86,10 @@ namespace
 		return {};
 	}
 
+	// The test and its receive callback access this state on the test actor.
 	struct CPeerState
 	{
+		TCVector<TCPromise<void>> m_ReceiveWaiters; // Resolved when data is received
 		CStr m_Received;
 	};
 
@@ -97,6 +99,11 @@ namespace
 		Callbacks.m_fOnReceiveData = g_ActorFunctor / [_pState](CSharedByteVector _Data) -> TCFuture<void>
 			{
 				_pState->m_Received += CStr((ch8 const *)_Data.f_GetArray(), _Data.f_GetLen());
+
+				auto Waiters = fg_Move(_pState->m_ReceiveWaiters);
+				for (auto &Waiter : Waiters)
+					Waiter.f_SetResult();
+
 				co_return {};
 			}
 		;
@@ -116,17 +123,18 @@ namespace
 		return CSharedByteVector(fg_Move(Data));
 	}
 
-	TCFuture<bool> fg_WaitUntil(NFunction::TCFunction<bool ()> _fDone)
+	// Checks _fDone again each time _pState receives data.
+	TCFuture<bool> fg_WaitUntil(TCSharedPointer<CPeerState> _pState, NFunction::TCFunction<bool ()> _fDone)
 	{
-		for (fp64 Waited = 0.0; Waited < g_Timeout; Waited += 0.01)
+		while (!_fDone())
 		{
-			if (_fDone())
-				co_return true;
-
-			co_await fg_Timeout(0.01);
+			TCPromiseFuturePair<void> Received;
+			_pState->m_ReceiveWaiters.f_Insert(fg_Move(Received.m_Promise));
+			if (!co_await fg_Move(Received.m_Future).f_Timeout(g_Timeout, "Timed out waiting for data").f_Wrap())
+				co_return false;
 		}
 
-		co_return _fDone();
+		co_return true;
 	}
 #endif
 }
@@ -361,7 +369,8 @@ void CVSock_Tests::f_DoTests()
 				(
 					co_await fg_WaitUntil
 					(
-						[pServerState]
+						pServerState
+						, [pServerState]
 						{
 							return pServerState->m_Received == "ping";
 						}
@@ -374,7 +383,8 @@ void CVSock_Tests::f_DoTests()
 				(
 					co_await fg_WaitUntil
 					(
-						[pClientState]
+						pClientState
+						, [pClientState]
 						{
 							return pClientState->m_Received == "pong";
 						}
