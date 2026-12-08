@@ -8,6 +8,7 @@
 #include <Mib/Concurrency/Actor/Timer>
 #include <Mib/Concurrency/AsyncDestroy>
 #include <Mib/File/File>
+#include <Mib/Time/Stopwatch>
 
 #ifndef DPlatformFamily_Windows
 #	include <sys/socket.h>
@@ -32,6 +33,29 @@ namespace
 {
 	fp64 g_Timeout = 30.0 * NMib::NTest::gc_TimeoutMultiplier;
 
+	// Callbacks report each change of the state that tests wait for, and a waiting test checks its condition again on each report. Reports from
+	// tests that run at the same time only cause extra checks.
+	struct CChangeWaiters
+	{
+		NThread::CMutual m_Lock;
+		TCMap<umint, TCPromise<void>> m_Waiters;
+		umint m_NextID = 0;
+	};
+
+	CChangeWaiters g_ChangeWaiters;
+
+	void fg_ReportChange()
+	{
+		TCMap<umint, TCPromise<void>> Waiters;
+		{
+			DMibLock(g_ChangeWaiters.m_Lock);
+			Waiters = fg_Move(g_ChangeWaiters.m_Waiters);
+		}
+
+		for (auto &Waiter : Waiters)
+			Waiter.f_SetResult();
+	}
+
 	// The test and its receive and close callbacks all access this state on the test actor.
 	struct CPeerState
 	{
@@ -52,6 +76,7 @@ namespace
 				_pState->m_nReceived += _Data.f_GetLen();
 				if (_pState->m_Received.f_GetLen() < 64)
 					_pState->m_Received += CStr((ch8 const *)_Data.f_GetArray(), _Data.f_GetLen());
+				fg_ReportChange();
 
 				if (!_pState->m_bHoldReceives)
 					co_return {};
@@ -67,6 +92,7 @@ namespace
 			{
 				_pState->m_ReceivedAtClose = _pState->m_Received;
 				_pState->m_bClosed = true;
+				fg_ReportChange();
 				co_return {};
 			}
 		;
@@ -81,17 +107,32 @@ namespace
 		return CSharedByteVector(fg_Move(Data));
 	}
 
+	// _fDone must only depend on state whose changes the callbacks report.
 	TCFuture<bool> fg_WaitUntil(NFunction::TCFunction<bool ()> _fDone)
 	{
-		for (fp64 Waited = 0.0; Waited < g_Timeout; Waited += 0.01)
+		NTime::CStopwatch Stopwatch(true);
+		while (!_fDone())
 		{
-			if (_fDone())
-				co_return true;
+			fp64 Remaining = g_Timeout - Stopwatch.f_GetTime();
+			if (Remaining <= 0.0)
+				co_return false;
 
-			co_await fg_Timeout(0.01);
+			TCPromiseFuturePair<void> Changed;
+			umint ID;
+			{
+				DMibLock(g_ChangeWaiters.m_Lock);
+				ID = g_ChangeWaiters.m_NextID++;
+				g_ChangeWaiters.m_Waiters[ID] = fg_Move(Changed.m_Promise);
+			}
+
+			if (!co_await fg_Move(Changed.m_Future).f_Timeout(Remaining, "Timed out waiting for a change").f_Wrap())
+			{
+				DMibLock(g_ChangeWaiters.m_Lock);
+				g_ChangeWaiters.m_Waiters.f_Remove(ID);
+			}
 		}
 
-		co_return _fDone();
+		co_return true;
 	}
 
 	TCFuture<CInheritedSocketHandle> fg_ConnectHandle(CNetAddress _Address)
