@@ -13,6 +13,19 @@ using namespace NMib::NStorage;
 
 namespace
 {
+	// Resolves its promise when the last copy of the host resolver that holds it is destroyed.
+	struct CResolverReleased
+	{
+		~CResolverReleased();
+
+		TCPromise<void> m_Released;
+	};
+
+	CResolverReleased::~CResolverReleased()
+	{
+		m_Released.f_SetResult();
+	}
+
 	struct CResolveActor_Tests : NTest::CTest
 	{
 		void f_DoTests();
@@ -304,7 +317,6 @@ namespace
 			{
 				NThread::CEvent m_Release;
 				TCPromise<void> m_Started;
-				TCPromise<void> m_Finished;
 				NAtomic::TCAtomic<uint32> m_nUnobservedCancellations{0};
 			};
 
@@ -343,17 +355,22 @@ namespace
 				}
 			;
 
-			CResolveActor::FHostResolver fResolve = [pState](NStr::CStr const &_Host, ENetAddressType _PreferType)
-				{
-					pState->m_Started.f_SetResult();
-					pState->m_Release.f_Wait();
-					pState->m_Finished.f_SetResult();
+			TCSharedPointer<CResolverReleased> pReleased = fg_Construct();
+			auto Released = pReleased->m_Released.f_Future();
 
-					return CResolveActor::CAddresses{CNetAddress(CNetAddressTCPv4(CNetAddressIPv4(127, 0, 0, 1), 0))};
-				}
-			;
+			TCActor<CResolveActor> Resolver;
+			{
+				CResolveActor::FHostResolver fResolve = [pState, pReleased = fg_Move(pReleased)](NStr::CStr const &_Host, ENetAddressType _PreferType)
+					{
+						pState->m_Started.f_SetResult();
+						pState->m_Release.f_Wait();
 
-			auto Resolver = fg_ConstructActor<CResolveActor>(fResolve);
+						return CResolveActor::CAddresses{CNetAddress(CNetAddressTCPv4(CNetAddressIPv4(127, 0, 0, 1), 0))};
+					}
+				;
+
+				Resolver = fg_ConstructActor<CResolveActor>(fResolve);
+			}
 			{
 				auto Lookup = co_await Resolver.f_Bind<&CResolveActor::f_ResolveHost>(NStr::CStr("abandoned.test"), ENetAddressType_None);
 				co_await pState->m_Started.f_Future();
@@ -363,9 +380,11 @@ namespace
 			co_await fg_Move(Probe.m_Result);
 
 			pState->m_Release.f_SetSignaled();
-			co_await pState->m_Finished.f_Future();
 			co_await fg_Move(Resolver).f_Destroy();
-			co_await fg_Timeout(0.1);
+
+			// The resolver and the abandoned lookup's dispatched function hold the copies of the host resolver. An actor destroys a dispatched
+			// function after its result has resumed the caller, so once the last copy is gone the abandoned lookup has handled its result.
+			co_await fg_Move(Released).f_Timeout(5.0, "The resolver kept its host resolver");
 
 			DMibExpect(pState->m_nUnobservedCancellations.f_Load(), ==, 0u);
 
