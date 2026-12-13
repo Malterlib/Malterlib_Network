@@ -67,8 +67,17 @@ enum ENetFlag
 
 `CResolveActor::f_Resolve` and `f_ResolveHost` return cancellable lookups. Keep the
 lookup's `m_Cancel` subscription alive while awaiting its `m_Result`, a vector of
-`CNetAddress` values. Cancellation stops delivery immediately; a query already
-sent through c-ares may finish internally.
+`CNetAddress` values. Releasing `m_Cancel` asks the resolver actor to cancel the
+lookup. A query already sent through c-ares may finish internally.
+
+Destroying or replacing a lookup marks any result it still holds as discarded.
+This prevents the future from reporting an exception as unobserved. A handler
+already registered with `m_Result.f_OnResultSet` still receives the result,
+including any cancellation error.
+
+If you move `m_Result` out of the lookup, the future receives `Lookup cancelled`
+only if the actor processes the cancellation before the lookup completes. If the
+lookup completes first, the future keeps its result.
 
 `f_Resolve` and `f_ResolveHost` use an actor-owned c-ares channel with socket readiness and timers
 provided by the I/O loop. It does not enable c-ares' event thread. Channel setup
