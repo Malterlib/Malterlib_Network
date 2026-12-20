@@ -326,7 +326,7 @@ private:
 
 	void fp_Test(TCFunction<TCTuple<FVirtualSocketFactory, FVirtualSocketFactory> ()> const &_fGetFactories, CStr const &_AcceptError, CStr const &_ConnectError, bool _bTestTimeout = false);
 	bool fp_TestConnect(TCSharedPointerSupportWeak<CState> const &_pState, CStr const &_AcceptError, CStr const &_ConnectError);
-	bool fp_WaitForCondition(TCFunction<bool ()> const &_fPredicate);
+	bool fp_WaitForCondition(DMibRunsGivenFunctionInPlace TCFunction<bool ()> const &_fPredicate);
 	void fp_TestUpgradeCheckDeferredBytes();
 	void fp_TestUpgradeCheckRemoteCloseFlush();
 	void fp_TestDeferredBytesBeforeAcceptClose();
@@ -1281,7 +1281,7 @@ bool CAsyncSocket_Tests::fp_TestConnect(TCSharedPointerSupportWeak<CState> const
 	return true;
 }
 
-bool CAsyncSocket_Tests::fp_WaitForCondition(TCFunction<bool ()> const &_fPredicate)
+bool CAsyncSocket_Tests::fp_WaitForCondition(DMibRunsGivenFunctionInPlace TCFunction<bool ()> const &_fPredicate)
 {
 	bool bTimedOut = false;
 
