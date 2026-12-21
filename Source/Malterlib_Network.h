@@ -324,13 +324,25 @@ namespace NMib::NSys::NNetwork
 	NMib::NStr::CStr fg_GetAddressString(CAddress _pAddress, NMib::NNetwork::ENetAddressStringFlag _Flags);
 
 	// Report to the supplied event when new data is received or when we are ready to send new data and when the connection is connected
-	void *fg_AsyncConnect(CAddress _pAddr, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange, CAddress _pBindAddr);
+	DMibFreshStorage void *fg_AsyncConnect(CAddress _pAddr, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange, CAddress _pBindAddr);
 	void fg_StartSocket(void *_pSocket); // Starts the event loop
 
 	// Report to the supplied event when a new connection has arrived
-	void *fg_Listen(CAddress _pAddr, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange, NMib::NNetwork::ENetFlag _Flags);
+	DMibFreshStorage void *fg_Listen
+		(
+			CAddress _pAddr
+			, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange
+			, NMib::NNetwork::ENetFlag _Flags
+		)
+	;
 	// Report to the supplied event when new data is received or when we are ready to send new data
-	void *fg_ListenDatagram(CAddress _pAddr, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange, NMib::NNetwork::ENetFlag _Flags);
+	DMibFreshStorage void *fg_ListenDatagram
+		(
+			CAddress _pAddr
+			, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange
+			, NMib::NNetwork::ENetFlag _Flags
+		)
+	;
 	// Report to the supplied event when new data is received or when we are ready to send new data
 	void *fg_Accept(void *_pSocket, NMib::NFunction::TCFunctionMovable<void (::NMib::NNetwork::ENetTCPState _StateAdded)> &&_fOnStateChange);
 
