@@ -81,7 +81,7 @@ namespace NMib::NNetwork
 		bool f_CanBeginSend() const;
 		NStorage::TCSharedPointer<NContainer::CByteVector> f_GetPinnedKeepAlive(umint _iBuffer) const;
 
-		uint8 *f_BeginSeal(umint _nWanted, umint &o_nRoom);
+		DMibReturnsPart() uint8 *f_BeginSeal(umint _nWanted, umint &o_nRoom);
 		void f_CommitSeal(umint _nBytes);
 
 		void f_SetOutboundCap(umint _nBytes);
@@ -89,7 +89,7 @@ namespace NMib::NNetwork
 
 		ETransferResult f_FillCipher();
 
-		uint8 *f_BeginHold(umint &o_nRoom);
+		DMibReturnsPart() uint8 *f_BeginHold(umint &o_nRoom);
 		void f_CommitHold(umint _nBytes);
 		umint f_TakeHeld(void *_pData, umint _nBytes);
 		umint f_GetHeld() const;
