@@ -16,8 +16,7 @@ namespace NMib::NNetwork
 	template <typename t_CResult>
 	auto CResolveActor::TCLookup<t_CResult>::operator = (TCLookup &&_Other) -> TCLookup &
 	{
-		if (this == &_Other)
-			return *this;
+		DMibFastCheck(this != &_Other);
 
 		if (m_Result.f_IsValid())
 			m_Result.f_DiscardResult();
