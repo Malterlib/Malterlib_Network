@@ -266,7 +266,7 @@ namespace NMib::NNetwork
 
 		CSSLSettings::EVerificationFlag f_GetVerificationFlags() const;
 		CSSLConnectionResult &f_GetConnectionResult();
-		CSSLConnectionResult const &f_GetConnectionResult() const;
+		DMibReturnsPart() CSSLConnectionResult const &f_GetConnectionResult() const;
 
 		NCryptography::CHashDigest_SHA256 f_GetSessionKeyDigest() const;
 		NStr::CStr f_GetProtocolVersion() const;

@@ -384,7 +384,7 @@ namespace NMib::NNetwork
 		CSSLContext::EState f_GetState() const;
 		void f_ReportInvalidContext(CSSLConnectionResult &_ConnectionResult) const;
 		CSSLSettings::EVerificationFlag f_GetVerificationFlags() const;
-		CSSLSettings const &f_GetSettings() const;
+		DMibReturnsPart() CSSLSettings const &f_GetSettings() const;
 		static bool fs_VerifyHostname(NStr::CStr const &_Hostname, X509 *_pCertificate);
 		static int fs_VerifyCallback(int _PreVerifyOK, X509_STORE_CTX *_pStoreContext);
 		static X509_CRL *fs_LoadCRL(NContainer::CByteVector const &_CRLData);

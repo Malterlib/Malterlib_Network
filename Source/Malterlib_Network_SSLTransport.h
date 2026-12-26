@@ -65,7 +65,7 @@ namespace NMib::NNetwork
 		bool f_IsFull() const;
 		umint f_GetPendingRead() const;
 		bool f_IsEndOfStream() const;
-		NStr::CStr const &f_GetTransportError() const;
+		DMibReturnsPart() NStr::CStr const &f_GetTransportError() const;
 
 		ETransferResult f_Read(void *_pData, umint _nBytes, umint &o_nRead);
 		ETransferResult f_Write(void const *_pData, umint _nBytes, umint &o_nWritten);

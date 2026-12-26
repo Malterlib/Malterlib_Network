@@ -171,7 +171,7 @@ namespace NMib::NNetwork
 		TCNetAddressTCP &operator = (TCNetAddressTCP const &_Src);
 		TCNetAddressTCP &operator = (t_CIPAddress const &_Src);
 
-		t_CIPAddress const &f_GetIP() const;
+		DMibReturnsPart() t_CIPAddress const &f_GetIP() const;
 		static ENetAddressType fs_GetType();
 
 		static constexpr ENetAddressType mc_Type = t_Type;
