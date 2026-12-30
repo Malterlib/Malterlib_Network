@@ -343,6 +343,45 @@ void CAsyncSocketAdopt_Tests::f_DoTests()
 		}
 
 		{
+			DMibTestPath("Timeout Turned Off");
+
+			// Turn the timeout off while its timer is being registered, and while the timer can be due. The connection is idle for longer than each
+			// timeout, so a timer that still ran would close it.
+			for (umint iTimeout = 0; iTimeout < 10; ++iTimeout)
+			{
+				// Queue both calls from the socket actor, so the timeout can't expire between them.
+				co_await
+					(
+						g_Dispatch(AdoptedSocket.f_GetActor()) / [Actor = AdoptedSocket.f_GetActor()]() -> TCFuture<void>
+						{
+							Actor(&CAsyncSocketActor::f_SetTimeout, 0.02).f_DiscardResult();
+							co_await Actor(&CAsyncSocketActor::f_SetTimeout, 0.0);
+
+							co_return {};
+						}
+					)
+					.f_Timeout(g_Timeout, "Timed out turning the timeout off")
+				;
+				co_await fg_Timeout(0.025);
+			}
+
+			pServerState->m_Received = "";
+			co_await AdoptedSocket(&CAsyncSocketActor::f_SendData, fg_Bytes("idle"), uint32(0)).f_Timeout(g_Timeout, "Timed out sending");
+			DMibExpectTrue
+				(
+					co_await fg_WaitUntil
+					(
+						[pServerState]
+						{
+							return pServerState->m_Received == "idle";
+						}
+					)
+				)
+			;
+			DMibExpectFalse(pAdoptedState->m_bClosed);
+		}
+
+		{
 			DMibTestPath("Receive Future Stops Reading");
 
 			pAdoptedState->m_bHoldReceives = true;

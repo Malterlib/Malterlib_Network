@@ -2602,6 +2602,7 @@ namespace NMib::NNetwork
 	void CAsyncSocketActor::CInternal::f_StopTimeout()
 	{
 		m_TimeoutTimerSubscription.f_Clear();
+		++m_TimeoutTimerSubscriptionSequence; // Also drops a timer whose registration has not finished.
 	}
 
 	void CAsyncSocketActor::CInternal::f_SetupTimeout()
@@ -2610,10 +2611,13 @@ namespace NMib::NNetwork
 		if (m_Timeout == 0.0)
 			return; // Timeout disabled
 
+		if (m_State == EState_Disconnected && (!m_pSocket || (!m_nOutgoingQueuedBytes && !m_nSendOpsInFlight)))
+			return; // Nothing is left that can time out, and nothing would stop the timer.
+
 		m_TimeoutReceivedData.f_Start();
 		m_TimeoutSentData.f_Start();
 
-		auto Sequence = ++m_TimeoutTimerSubscriptionSequence;
+		auto Sequence = m_TimeoutTimerSubscriptionSequence;
 		fg_RegisterTimer
 			(
 				m_Timeout / 2.0
@@ -2645,6 +2649,10 @@ namespace NMib::NNetwork
 
 	void CAsyncSocketActor::CInternal::f_UpdateTimeout()
 	{
+		// The timer can still tick once after the timeout was turned off.
+		if (m_Timeout == 0.0)
+			return;
+
 		if (m_State == EState_Connected)
 		{
 			// A pause can hide data waiting on the socket. Skip the connected receive-idle check until reads resume and restart the idle interval.
