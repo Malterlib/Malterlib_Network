@@ -963,6 +963,13 @@ namespace NMib::NNetwork
 			uint16_t m_ID;
 		};
 
+		static constexpr CGroup c_PostQuantumGroups[] =
+			{
+				// malterlib-format table
+				  {256, SSL_GROUP_MLKEM1024}
+				, {192, SSL_GROUP_X25519_MLKEM768}
+			}
+		;
 		static constexpr CGroup c_Groups[] =
 			{
 				// malterlib-format table
@@ -975,16 +982,29 @@ namespace NMib::NNetwork
 		NContainer::TCVector<uint16_t> AllowedGroups;
 		NContainer::TCVector<uint16_t> AllowedAlgorithms;
 
+		auto fAllowGroups = [&](auto const &_Groups)
+			{
+				for (auto Strength : StrengthOrder)
+				{
+					for (auto const &Group : _Groups)
+					{
+						if (Group.m_Strength == Strength && Strength >= Minimum)
+							AllowedGroups.f_InsertLast(Group.m_ID);
+					}
+				}
+			}
+		;
+
+		// Post-quantum groups of any strength come before elliptic curves
+		if (mp_Settings.m_Protocol != CSSLSettings::EProtocol_TLS_1_2)
+			fAllowGroups(c_PostQuantumGroups);
+
+		fAllowGroups(c_Groups);
+
 		for (auto Strength : StrengthOrder)
 		{
 			if (Strength < Minimum)
 				continue;
-
-			for (auto const &Group : c_Groups)
-			{
-				if (Group.m_Strength == Strength)
-					AllowedGroups.f_InsertLast(Group.m_ID);
-			}
 
 			for (auto Algorithm : s_DefaultAlgos)
 			{
@@ -1302,14 +1322,25 @@ namespace NMib::NNetwork
 		if (mp_pContext->f_IsClientContext())
 		{
 			auto Minimum = mp_pContext->f_GetSettings().m_MinimumCryptoStrength;
+			uint16_t PostQuantumGroup = SSL_GROUP_X25519_MLKEM768;
 			uint16_t Group = SSL_GROUP_SECP384R1;
 			if (Minimum == NCryptography::ECryptoStrength::mc_EquivalentSymmetric128bit)
 				Group = SSL_GROUP_X25519;
 			else if (Minimum == NCryptography::ECryptoStrength::mc_EquivalentSymmetric256bit)
+			{
+				PostQuantumGroup = SSL_GROUP_MLKEM1024;
 				Group = SSL_GROUP_SECP521R1;
+			}
+
+			// A server that selects one of these groups can proceed without a HelloRetryRequest.
+			uint16_t Shares[2];
+			umint nShares = 0;
+			if (mp_pContext->f_GetSettings().m_Protocol != CSSLSettings::EProtocol_TLS_1_2)
+				Shares[nShares++] = PostQuantumGroup;
+			Shares[nShares++] = Group;
 
 			ERR_clear_error();
-			if (!SSL_set1_client_key_shares(f_GetSSL(), &Group, 1))
+			if (!SSL_set1_client_key_shares(f_GetSSL(), Shares, nShares))
 				DMibErrorCryptography(fg_GetExceptionStr("Failed to configure the initial TLS client key share"));
 		}
 
@@ -1439,8 +1470,12 @@ namespace NMib::NNetwork
 	{
 		switch (SSL_get_group_id(f_GetSSL()))
 		{
-		case SSL_GROUP_SECP521R1: return 256;
-		case SSL_GROUP_SECP384R1: return 192;
+		case SSL_GROUP_MLKEM1024:
+		case SSL_GROUP_SECP521R1:
+			return 256;
+		case SSL_GROUP_X25519_MLKEM768:
+		case SSL_GROUP_SECP384R1:
+			return 192;
 		case SSL_GROUP_SECP256R1:
 		case SSL_GROUP_X25519:
 			return 128;

@@ -21,6 +21,9 @@ namespace
 	struct CTLSVersions_Tests : NTest::CTest
 	{
 		static NContainer::CByteVector fs_ConfiguredClientHello(CSSLSettings const &_Settings);
+		static auto fs_ConnectPeer(CSSLContext::EType _Type, CSSLSettings const &_Settings, CSSLSettings const &_ServerCredentials, NContainer::TCVector<uint16_t> const &_Groups)
+			-> NStorage::TCTuple<uint16, uint16>
+		;
 		static NContainer::TCVector<uint16> fs_ClientHelloIDs(NContainer::CByteVector const &_Hello, uint16 _ExtensionType);
 		static NContainer::CByteVector fs_ClientHello(uint32 _MinimumBits, bool _bConfigurePolicy = true);
 		static umint fs_CipherOffset(NContainer::CByteVector const &_Hello);
@@ -108,6 +111,137 @@ namespace
 		Hello.f_SetLen(nReceived);
 
 		return Hello;
+	}
+
+	// Completes a TLS 1.3 handshake with a BoringSSL peer that only has the given groups, in its order of preference.
+	// Returns the selected group and the strength that our side reports for it.
+	auto CTLSVersions_Tests::fs_ConnectPeer(CSSLContext::EType _Type, CSSLSettings const &_Settings, CSSLSettings const &_ServerCredentials, NContainer::TCVector<uint16_t> const &_Groups)
+		-> NStorage::TCTuple<uint16, uint16>
+	{
+		using namespace NCryptography::NBoringSSL;
+
+		CNetAddressTCPv4 Address;
+		Address.f_SetLocalhost();
+		Address.m_Port = 0;
+		CSocket Listener;
+		Listener.f_Listen(Address, nullptr, ENetFlag_None);
+		Address.m_Port = Listener.f_GetListenPort();
+
+		CSocket Socket;
+		Socket.f_Connect(Address);
+
+		CSocket PeerSocket;
+		NTime::CStopwatch Timeout(true);
+		auto fWait = [&]
+			{
+				if (Timeout.f_GetTime() >= 10.0 * NTest::gc_TimeoutMultiplier)
+					DMibError("Timed out connecting to the TLS peer");
+
+				NSys::fg_Thread_Sleep(0.005f);
+			}
+		;
+
+		for (PeerSocket.f_Accept(&Listener, nullptr); !PeerSocket.f_IsValid(); PeerSocket.f_Accept(&Listener, nullptr))
+			fWait();
+
+		bool bServer = _Type == CSSLContext::EType_Server;
+		TCSharedPointer<CSSLContext> pContext = fg_Construct(_Type, _Settings);
+		CSSLConnection Connection(pContext, {}, {}, bServer ? CStr() : CStr("localhost"));
+		Connection.f_GiveSocket(&Socket);
+
+		bssl::UniquePtr<SSL> pPeer;
+		fg_RunProtectRegisters
+			(
+				[&]
+				{
+					bssl::UniquePtr<SSL_CTX> pPeerContext(SSL_CTX_new(TLS_method()));
+					uint16_t Signatures[] = {SSL_SIGN_ECDSA_SECP521R1_SHA512, SSL_SIGN_ECDSA_SECP256R1_SHA256};
+					if
+					(
+						!pPeerContext
+						|| !SSL_CTX_set_min_proto_version(pPeerContext.get(), TLS1_3_VERSION)
+						|| !SSL_CTX_set1_group_ids(pPeerContext.get(), _Groups.f_GetArray(), _Groups.f_GetLen())
+						|| !SSL_CTX_set_signing_algorithm_prefs(pPeerContext.get(), Signatures, fg_ArraySize(Signatures))
+						|| !SSL_CTX_set_verify_algorithm_prefs(pPeerContext.get(), Signatures, fg_ArraySize(Signatures))
+					)
+					{
+						DMibErrorCryptography(fg_GetExceptionStr("Could not configure the TLS peer"));
+					}
+
+					if (!bServer)
+					{
+						bssl::UniquePtr<X509> pCertificate(fg_LoadCertificate(_ServerCredentials.m_PublicCertificateData));
+						bssl::UniquePtr<EVP_PKEY> pKey(fg_LoadPrivateKey(_ServerCredentials.m_PrivateKeyData));
+						if (!SSL_CTX_use_certificate(pPeerContext.get(), pCertificate.get()) || !SSL_CTX_use_PrivateKey(pPeerContext.get(), pKey.get()))
+							DMibErrorCryptography(fg_GetExceptionStr("Could not set the TLS peer's certificate and private key"));
+					}
+
+					pPeer.reset(SSL_new(pPeerContext.get()));
+					bssl::UniquePtr<BIO> pRead(BIO_new(BIO_s_mem()));
+					bssl::UniquePtr<BIO> pWrite(BIO_new(BIO_s_mem()));
+					if (!pPeer || !pRead || !pWrite)
+						DMibErrorCryptography(fg_GetExceptionStr("Could not allocate the TLS peer or its buffers"));
+
+					SSL_set_bio(pPeer.get(), pRead.release(), pWrite.release());
+					if (bServer)
+						SSL_set_connect_state(pPeer.get());
+					else
+						SSL_set_accept_state(pPeer.get());
+				}
+			)
+		;
+
+		NContainer::CByteVector Outgoing;
+		umint nSent = 0;
+		for (bool bPeerDone = false;; fWait())
+		{
+			if (!Connection.f_Connected())
+			{
+				if (bServer)
+					Connection.f_Accept();
+				else
+					Connection.f_Connect();
+			}
+			Connection.f_FlushPending();
+
+			uint8 Received[4096];
+			bool bEndOfStream = false;
+			umint nReceived = PeerSocket.f_Receive(Received, sizeof(Received), bEndOfStream);
+
+			fg_RunProtectRegisters
+				(
+					[&]
+					{
+						if (nReceived && BIO_write(SSL_get_rbio(pPeer.get()), Received, int(nReceived)) != int(nReceived))
+							DMibErrorCryptography(fg_GetExceptionStr("Could not write handshake data to the TLS peer"));
+
+						ERR_clear_error();
+						auto Result = SSL_do_handshake(pPeer.get());
+						if (Result == 1)
+							bPeerDone = true;
+						else if (SSL_get_error(pPeer.get(), Result) != SSL_ERROR_WANT_READ)
+							DMibErrorCryptography(fg_GetExceptionStr("TLS handshake with the peer failed"));
+
+						uint8 Data[4096];
+						for (int nData; (nData = BIO_read(SSL_get_wbio(pPeer.get()), Data, sizeof(Data))) > 0;)
+							Outgoing.f_Insert(Data, nData);
+
+						ERR_clear_error();
+					}
+				)
+			;
+
+			if (nSent < Outgoing.f_GetLen())
+				nSent += PeerSocket.f_Send(Outgoing.f_GetArray() + nSent, Outgoing.f_GetLen() - nSent);
+
+			if (bPeerDone && Connection.f_Connected())
+				break;
+
+			if (bEndOfStream && !bPeerDone)
+				DMibError("The connection was closed before the handshake with the TLS peer completed");
+		}
+
+		return {SSL_get_group_id(pPeer.get()), Connection.f_GetKeyExchangeStrength()};
 	}
 
 	NContainer::TCVector<uint16> CTLSVersions_Tests::fs_ClientHelloIDs(NContainer::CByteVector const &_Hello, uint16 _ExtensionType)
@@ -555,8 +689,8 @@ namespace
 				Client.m_CACertificateData = Server.m_PublicCertificateData;
 				Client.m_MinimumCryptoStrength = Server.m_MinimumCryptoStrength;
 
-				bool bExpectedRetry = !Case.m_bStrict && CStr(Case.m_pExpected) == "TLSv1.3";
-				auto Digest = co_await fs_CheckConnection(fg_Move(Client), fg_Move(Server), Case.m_pExpected, Case.m_bStrict ? 256 : 128, bExpectedRetry);
+				bool bPostQuantum = CStr(Case.m_pExpected) == "TLSv1.3";
+				auto Digest = co_await fs_CheckConnection(fg_Move(Client), fg_Move(Server), Case.m_pExpected, Case.m_bStrict ? 256 : (bPostQuantum ? 192 : 128), false);
 				auto &Previous = PreviousDigests[CStr(Case.m_pExpected)];
 				if (!Previous.f_IsEmpty())
 					DMibExpect(Digest, !=, Previous);
@@ -723,20 +857,36 @@ namespace
 
 						auto Groups = fs_ClientHelloIDs(Hello, TLSEXT_TYPE_supported_groups);
 
-						DMibAssert(Groups.f_GetLen(), ==, Case.m_Groups.f_GetLen());
+						NContainer::TCVector<uint16> ExpectedGroups;
+						if (Protocol == CSSLSettings::EProtocol_TLS_1_3)
+						{
+							ExpectedGroups.f_InsertLast(SSL_GROUP_MLKEM1024);
+							if (Case.m_Minimum != EStrength::mc_EquivalentSymmetric256bit)
+							{
+								ExpectedGroups.f_InsertLast(SSL_GROUP_X25519_MLKEM768);
+								if (Case.m_Groups[0] != SSL_GROUP_SECP521R1)
+									fg_Swap(ExpectedGroups[0], ExpectedGroups[1]);
+							}
+						}
+
+						for (auto Group : Case.m_Groups)
+							ExpectedGroups.f_InsertLast(Group);
+
+						DMibAssert(Groups.f_GetLen(), ==, ExpectedGroups.f_GetLen());
 						for (umint iGroup = 0; iGroup < Groups.f_GetLen(); ++iGroup)
 						{
 							DMibTestPath("Group {}"_f << iGroup);
 
-							DMibExpect(Groups[iGroup], ==, Case.m_Groups[iGroup]);
+							DMibExpect(Groups[iGroup], ==, ExpectedGroups[iGroup]);
 						}
 
 						if (Protocol == CSSLSettings::EProtocol_TLS_1_3)
 						{
 							auto Shares = fs_ClientHelloIDs(Hello, TLSEXT_TYPE_key_share);
 
-							DMibAssert(Shares.f_GetLen(), ==, umint(1));
-							DMibExpect(Shares[0], ==, Case.m_InitialShare);
+							DMibAssert(Shares.f_GetLen(), ==, umint(2));
+							DMibExpect(Shares[0], ==, uint16(Case.m_Minimum == EStrength::mc_EquivalentSymmetric256bit ? SSL_GROUP_MLKEM1024 : SSL_GROUP_X25519_MLKEM768));
+							DMibExpect(Shares[1], ==, Case.m_InitialShare);
 						}
 
 						auto Algorithms = fs_ClientHelloIDs(Hello, TLSEXT_TYPE_signature_algorithms);
@@ -845,6 +995,96 @@ namespace
 
 					fs_CheckInitialKeyShare(StrongServer, Hello, Groups[iMinimum]);
 				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("SelectedGroup") -> TCFuture<void>
+			{
+				struct CGroupCase
+				{
+					ch8 const *m_pName;
+					EStrength m_Minimum;
+					NContainer::TCVector<uint16_t> m_PeerGroups;
+					uint16 m_Selected;
+					uint16 m_Strength;
+				};
+
+				NContainer::TCVector<uint16_t> AllGroups{SSL_GROUP_SECP256R1, SSL_GROUP_SECP521R1, SSL_GROUP_X25519_MLKEM768, SSL_GROUP_MLKEM1024};
+				auto Blocking = fg_BlockingActor();
+
+				CGroupCase Cases[] =
+					{
+						{"OnlyMLKEM1024", EStrength::mc_Compatible, {SSL_GROUP_MLKEM1024}, SSL_GROUP_MLKEM1024, 256}
+						, {"OnlyMLKEM1024Minimum256", EStrength::mc_EquivalentSymmetric256bit, {SSL_GROUP_MLKEM1024}, SSL_GROUP_MLKEM1024, 256}
+						, {"OnlyX25519MLKEM768", EStrength::mc_Compatible, {SSL_GROUP_X25519_MLKEM768}, SSL_GROUP_X25519_MLKEM768, 192}
+						, {"OnlyX25519MLKEM768Minimum192", EStrength::mc_EquivalentSymmetric192bit, {SSL_GROUP_X25519_MLKEM768}, SSL_GROUP_X25519_MLKEM768, 192}
+						, {"OnlyCurve", EStrength::mc_Compatible, {SSL_GROUP_X25519}, SSL_GROUP_X25519, 128}
+						, {"OnlyCurveMinimum256", EStrength::mc_EquivalentSymmetric256bit, {SSL_GROUP_SECP521R1}, SSL_GROUP_SECP521R1, 256}
+						, {"NoMLKEM1024Minimum256", EStrength::mc_EquivalentSymmetric256bit, {SSL_GROUP_X25519_MLKEM768, SSL_GROUP_SECP521R1}, SSL_GROUP_SECP521R1, 256}
+					}
+				;
+
+				for (auto Type : {CSSLContext::EType_Client, CSSLContext::EType_Server})
+				{
+					for (auto Protocol : {CSSLSettings::EProtocol_TLS, CSSLSettings::EProtocol_TLS_1_3, CSSLSettings::EProtocol_SSL})
+					{
+						for (auto const &Case : Cases)
+						{
+							DMibTestPath("{} Protocol {} {}"_f << (Type == CSSLContext::EType_Client ? "Client" : "Server") << uint32(Protocol) << Case.m_pName);
+
+							CSSLSettings Settings;
+							if (Type == CSSLContext::EType_Server)
+								Settings = StrongServer;
+							else
+								Settings.m_CACertificateData = StrongServer.m_PublicCertificateData;
+
+							Settings.m_Protocol = Protocol;
+							Settings.m_MinimumCryptoStrength = Case.m_Minimum;
+
+							auto [Group, Strength] = co_await
+								(
+									g_Dispatch(Blocking) / [Type, Settings = fg_Move(Settings), StrongServer, Groups = Case.m_PeerGroups]
+									{
+										return fs_ConnectPeer(Type, Settings, StrongServer, Groups);
+									}
+								)
+							;
+
+							DMibExpect(Group, ==, Case.m_Selected);
+							DMibExpect(Strength, ==, Case.m_Strength);
+						}
+					}
+				}
+
+				// The strength of the certificate decides between the post-quantum groups, also when the peer prefers a curve
+				for (bool bStrong : {false, true})
+				{
+					DMibTestPath(bStrong ? "StrongCertificate" : "CompatibleCertificate");
+
+					auto [Group, Strength] = co_await
+						(
+							g_Dispatch(Blocking) / [Settings = bStrong ? StrongServer : CompatibleServer, AllGroups]
+							{
+								return fs_ConnectPeer(CSSLContext::EType_Server, Settings, {}, AllGroups);
+							}
+						)
+					;
+
+					DMibExpect(Group, ==, uint16(bStrong ? SSL_GROUP_MLKEM1024 : SSL_GROUP_X25519_MLKEM768));
+					DMibExpect(Strength, ==, uint16(bStrong ? 256 : 192));
+				}
+
+				co_return {};
+			};
+
+			DMibTestCategory("RetryForPreferredGroup") -> TCFuture<void>
+			{
+				// The certificate makes the server prefer ML-KEM-1024, which the client allows but sends no key share for
+				CSSLSettings Client;
+				Client.m_CACertificateData = StrongServer.m_PublicCertificateData;
+
+				co_await fs_CheckConnection(fg_Move(Client), StrongServer, "TLSv1.3", 256, true);
 
 				co_return {};
 			};

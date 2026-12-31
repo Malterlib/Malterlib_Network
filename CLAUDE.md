@@ -211,9 +211,17 @@ stronger algorithms while allowing weaker supported choices. Opt into a minimum
 with `mc_EquivalentSymmetric128bit`, `mc_EquivalentSymmetric192bit`, or
 `mc_EquivalentSymmetric256bit`; it applies to encryption, key exchange, and
 certificate-chain keys and signatures. The distribution manager defaults to
-`mc_EquivalentSymmetric256bit`. The minimum also selects the initial TLS 1.3 key
-share. Group and signature preferences follow the local certificate's strength,
-or the minimum when no certificate is configured (256-bit preference in compatible mode).
+`mc_EquivalentSymmetric256bit`. The local certificate's strength determines the order of
+key exchange groups and signature algorithms. Without a certificate, the preference follows
+the minimum, or 256 bits in compatible mode.
+
+In TLS 1.3, the post-quantum groups come before the elliptic curves, and the preferred
+strength orders each of the two kinds. They are ML-KEM-1024 (256-bit) and X25519 with
+ML-KEM-768 (192-bit). Web browsers use the latter. Without a post-quantum group that both
+peers allow, they use an elliptic curve that both allow. Without one, the handshake fails.
+
+The initial ClientHello of a client that offers TLS 1.3 has a key share for one group of
+each kind, selected by the minimum. A TLS 1.3 server that selects another group needs a retry.
 
 ### SSL/TLS Socket Connection
 
